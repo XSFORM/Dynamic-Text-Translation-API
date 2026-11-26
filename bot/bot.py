@@ -126,7 +126,9 @@ RR_IP_FILE_AGTS = "/var/www/html/current_vpn_ip_agts.txt"
 RR_IP_FILE_TELEKOM = "/var/www/html/current_vpn_ip_telekom.txt"
 RR_PPTP_IP_FILE_AGTS = "/var/www/html/current_pptp_ip_agts.txt"
 RR_PPTP_IP_FILE_TELEKOM = "/var/www/html/current_pptp_ip_telekom.txt"
-ISP_NAMES = {"agts": "АГТС", "telekom": "Телеком", "all": "Все"}
+# "all" on a pool IP means it works on both ISPs without shaping, so both
+# АГТС and Телеком routers can use it (see _auto_ip_check_single).
+ISP_NAMES = {"agts": "АГТС", "telekom": "Телеком", "all": "АГТС+Телеком"}
 
 # OUI vendor lookup (first 3 bytes of MAC → manufacturer)
 _OUI_VENDORS = {
@@ -7499,7 +7501,7 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
             lines.append("━━━ 📡 <b>Телеком</b> ━━━")
             lines.extend(groups["telekom"])
         if groups.get("all"):
-            lines.append("━━━ 🌐 <b>Все</b> ━━━")
+            lines.append("━━━ 🏢📡 <b>АГТС+Телеком</b> (общие) ━━━")
             lines.extend(groups["all"])
     else:
         for i, entry in enumerate(pool, 1):
@@ -7557,6 +7559,7 @@ def _auto_ip_text_and_kb() -> tuple:
             InlineKeyboardButton("🏢 Сменить АГТС", callback_data='aip_switch_agts'),
             InlineKeyboardButton("📡 Сменить Телеком", callback_data='aip_switch_telekom'),
         ])
+        kb.append([InlineKeyboardButton("🏢📡 Сменить оба (общий IP)", callback_data='aip_switch_both')])
         kb.append([InlineKeyboardButton("🏷 Тег ISP", callback_data='aip_set_isp')])
     kb.append([InlineKeyboardButton("\U0001f3e0 Меню", callback_data='home')])
     return "\n".join(lines), kb
@@ -9330,6 +9333,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_switch_isp(update, context, "agts")
     elif data == 'aip_switch_telekom':
         await auto_ip_switch_isp(update, context, "telekom")
+    elif data == 'aip_switch_both':
+        await auto_ip_switch_both(update, context)
+    elif data.startswith('aip_both_set:'):
+        await auto_ip_both_set(update, context, data[len('aip_both_set:'):])
     elif data.startswith('aip_isp_set:'):
         # aip_isp_set:ISP:IP
         parts = data[len('aip_isp_set:'):].split(':', 1)
@@ -13938,6 +13945,20 @@ HELP_TEXT = f"""
   Полная изоляция: замена АГТС не трогает
   файл Телеком и наоборот.
 
+  🏢📡 Тег «АГТС+Телеком» — для IP, который
+  работает без шейпинга у обоих провайдеров.
+  Такой IP доступен как запасной обоим, и при
+  блокировке бот ставит его ПЕРВЫМ:
+    1) общий IP, на котором уже сидит второй
+       провайдер (оба окажутся на одном IP),
+    2) другие общие IP,
+    3) только потом IP своего провайдера.
+  Если оба провайдера сидели на одном общем
+  IP и его заблокировали — оба сразу переходят
+  на один новый общий IP (один блок = один IP).
+  🏢📡 Сменить оба — вручную поставить один
+  общий IP сразу на АГТС и Телеком.
+
 ═══════════════════════
    ПОДСЕТЬ (/24)
 ═══════════════════════
@@ -14178,6 +14199,34 @@ async def cmd_backup_restore_apply(update: Update, context: ContextTypes.DEFAULT
 #  AUTO IP — background monitor
 # =====================================================================
 
+def _apply_isp_ip(isp: str, ip: str):
+    """Point one ISP at `ip`: its VPN file, its PPTP file and the saved state."""
+    _set_current_isp_ip(isp, ip)
+    auto_ip_state[f"current_{isp}"] = ip
+    pptp_file = ISP_PPTP_FILES.get(isp)
+    if pptp_file:
+        rr_write_file(pptp_file, ip + "\n")
+    _save_auto_ip_state(auto_ip_state)
+
+
+def _prefer_shared(ordered: list, isp: str) -> list:
+    """Reorder replacement candidates for one ISP, keeping rotation order
+    inside each group:
+      1. a shared (АГТС+Телеком) IP the other ISP is already on — both ISPs
+         end up on one IP;
+      2. other shared IPs;
+      3. IPs of this ISP only.
+    Fewer IPs in use means fewer IPs burned per block."""
+    others = [i for i in ISP_LIST if i != isp]
+    other_cur = {_get_current_isp_ip(o) for o in others}
+
+    def rank(e):
+        if e.get("isp", "all") == "all":
+            return 0 if e["ip"] in other_cur else 1
+        return 2
+    return sorted(ordered, key=rank)  # sorted() is stable
+
+
 async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str = ""):
     """Check a single current IP and switch if needed.
     Returns (new_ip, switch_reason) or (None, None) if no switch needed.
@@ -14242,6 +14291,8 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
     # Find replacement
     cur_idx = next((i for i, e in enumerate(pool) if e["ip"] == current_ip), -1)
     ordered = pool[cur_idx + 1:] + pool[:cur_idx]
+    if isp_label in ISP_LIST:
+        ordered = _prefer_shared(ordered, isp_label)
     for entry in ordered:
         alt_ok = await asyncio.to_thread(
             ping_via_ssh, entry["ip"],
@@ -14288,27 +14339,37 @@ async def auto_ip_monitor(app):
                     new_ip, switch_reason = await _auto_ip_check_single(app, isp_pool, current_ip, isp)
                     if new_ip and switch_reason:
                         old_ip = current_ip
-                        _set_current_isp_ip(isp, new_ip)
-                        auto_ip_state[f"current_{isp}"] = new_ip
-                        # Also write ISP-specific PPTP file
-                        pptp_file = ISP_PPTP_FILES.get(isp)
-                        if pptp_file:
-                            rr_write_file(pptp_file, new_ip + "\n")
-                        _save_auto_ip_state(auto_ip_state)
+                        _apply_isp_ip(isp, new_ip)
                         # ISP mode: only update ISP-specific files, NOT general
                         rr_append_history(f"AUTO-{isp.upper()}: {old_ip} -> {new_ip} ({switch_reason})")
                         auto_ip_fail_count[isp] = 0
                         auto_ip_down_count[isp] = 0
                         label_entry = next((e for e in pool if e["ip"] == new_ip), {})
                         label = label_entry.get("label", new_ip)
-                        isp_name = ISP_NAMES.get(isp, isp)
+                        switched = [isp]
+                        # One block, one replacement: if the other ISP sat on the
+                        # same (shared) IP that just died and the new one is
+                        # shared too, move it right now instead of letting it
+                        # count its own failures and maybe pick a different IP.
+                        if label_entry.get("isp", "all") == "all":
+                            for other in ISP_LIST:
+                                if other != isp and _get_current_isp_ip(other) == old_ip:
+                                    _apply_isp_ip(other, new_ip)
+                                    auto_ip_fail_count[other] = 0
+                                    auto_ip_down_count[other] = 0
+                                    rr_append_history(f"AUTO-{other.upper()}: {old_ip} -> {new_ip} "
+                                                      f"(вместе с {isp.upper()}, общий IP)")
+                                    switched.append(other)
+                        isp_name = " + ".join(ISP_NAMES.get(i, i) for i in switched)
                         reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
+                        shared_note = ("\n🏢📡 Оба провайдера на одном общем IP."
+                                       if label_entry.get("isp", "all") == "all" else "")
                         try:
                             await app.bot.send_message(
                                 ADMIN_ID,
                                 f"🔄 <b>Авто-замена IP ({isp_name})</b>\n\n"
                                 f"{reason_text}: <code>{old_ip}</code>\n"
-                                f"✅ Новый IP: <code>{new_ip}</code> ({label})\n"
+                                f"✅ Новый IP: <code>{new_ip}</code> ({label}){shared_note}\n"
                                 f"<i>Общий IP не изменён.</i>",
                                 parse_mode="HTML"
                             )
@@ -14676,7 +14737,7 @@ async def auto_ip_switch_isp(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if not avail:
         await safe_edit_text(q, context,
             f"Нет IP в пуле для {ISP_NAMES.get(isp, isp)}.\n"
-            f"Добавьте IP или поставьте тег '{ISP_NAMES.get(isp, isp)}' / 'Все'.",
+            f"Добавьте IP или поставьте тег '{ISP_NAMES.get(isp, isp)}' / 'АГТС+Телеком'.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')]]))
         return
@@ -14716,6 +14777,57 @@ async def auto_ip_isp_set(update: Update, context: ContextTypes.DEFAULT_TYPE, is
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
+
+
+async def auto_ip_switch_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Pick one shared (АГТС+Телеком) IP and put both ISPs on it."""
+    q = update.callback_query
+    pool = load_ip_pool()
+    shared = [e for e in pool if e.get("isp", "all") == "all"]
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')]])
+    if not shared:
+        await safe_edit_text(q, context,
+            "В пуле нет общих IP.\n\nПоставьте IP тег <b>🏢📡 АГТС+Телеком</b> "
+            "(«🏷 Тег ISP»), если он работает без шейпинга у обоих провайдеров.",
+            parse_mode="HTML", reply_markup=back)
+        return
+    cur = {i: _get_current_isp_ip(i) for i in ISP_LIST}
+    kb = []
+    for e in shared:
+        ip = e["ip"]
+        marks = "".join(m for i, m in (("agts", "🏢"), ("telekom", "📡")) if cur.get(i) == ip)
+        kb.append([InlineKeyboardButton(
+            f"{ip} ({e.get('label', '')}){' ' + marks if marks else ''}",
+            callback_data=f"aip_both_set:{ip}")])
+    kb.append([InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')])
+    await safe_edit_text(q, context,
+        f"🏢📡 <b>Один IP для АГТС и Телекома</b>\n\n"
+        f"Сейчас: 🏢 <code>{cur.get('agts') or '—'}</code>, "
+        f"📡 <code>{cur.get('telekom') or '—'}</code>\n\n"
+        f"Выберите общий IP — его получат оба провайдера (VPN + PPTP).",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def auto_ip_both_set(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+    q = update.callback_query
+    pool = load_ip_pool()
+    entry = next((e for e in pool if e["ip"] == ip), None)
+    if not entry or entry.get("isp", "all") != "all":
+        await safe_edit_text(q, context, "Этот IP не помечен как общий (АГТС+Телеком).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
+        return
+    changes = []
+    for isp in ISP_LIST:
+        old = _get_current_isp_ip(isp)
+        if old != ip:
+            _apply_isp_ip(isp, ip)
+            rr_append_history(f"ISP-{isp.upper()}: {old} -> {ip} (общий IP)")
+        changes.append(f"{ISP_NAMES[isp]}: <code>{old or '—'}</code> → <code>{ip}</code>")
+    await safe_edit_text(q, context,
+        "✅ <b>Оба провайдера на одном IP</b>\n\n" + "\n".join(changes) +
+        "\n\n<i>Роутеры подхватят в течение 5 минут. Общий IP (без тега) не изменён.</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
 
 
 async def auto_ip_switch_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -14811,11 +14923,15 @@ async def auto_ip_tag_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, i
     kb = [
         [InlineKeyboardButton("🏢 АГТС", callback_data=f"aip_tag_set:{idx}:agts"),
          InlineKeyboardButton("📡 Телеком", callback_data=f"aip_tag_set:{idx}:telekom")],
-        [InlineKeyboardButton("🌐 Все", callback_data=f"aip_tag_set:{idx}:all")],
+        [InlineKeyboardButton("🏢📡 АГТС+Телеком", callback_data=f"aip_tag_set:{idx}:all")],
         [InlineKeyboardButton("◀️ Назад", callback_data='aip_set_isp')],
     ]
     await safe_edit_text(q, context,
-        f"🏷 Тег для <code>{ip}</code> ({label}):",
+        f"🏷 Тег для <code>{ip}</code> ({label}):\n\n"
+        f"<i>🏢📡 АГТС+Телеком — для IP, который работает без шейпинга "
+        f"у обоих провайдеров. При блокировке бот ставит такие IP первыми "
+        f"и старается держать оба провайдера на одном IP: один блок — "
+        f"один сгоревший IP вместо двух.</i>",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
