@@ -1212,6 +1212,10 @@ async def rtunnel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📋 Порты роутеров", callback_data='rt_ports')],
         [InlineKeyboardButton("📤 Залить на роутер", callback_data='rt_deploy_select')],
         [InlineKeyboardButton("🔍 Проверить автозапуск", callback_data='rt_check_autostart')],
+        [InlineKeyboardButton(
+            "🛡 Сторож туннелей: вкл (выключить)" if tunnel_watch_enabled()
+            else "🛡 Сторож туннелей: выкл (включить)",
+            callback_data='rt_watch_toggle')],
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
@@ -1512,6 +1516,30 @@ def _tunnel_cleanup_port(port: int) -> Tuple[bool, str]:
 # online router with a deployed tunnel whose port is missing gets its
 # tunnel started over SSH.
 TUNNEL_WATCH_EVERY_S = 30 * 60
+TUNNEL_WATCH_FILE = "/root/monitor_bot/tunnel_watch.json"
+TUNNEL_WATCH_REPORT_GAP_S = 24 * 3600   # same router's SSH failure: once a day max
+
+
+def tunnel_watch_enabled() -> bool:
+    try:
+        with open(TUNNEL_WATCH_FILE) as f:
+            return bool(json.load(f).get("enabled", True))
+    except Exception:
+        return True
+
+
+def tunnel_watch_set(enabled: bool):
+    atomic_write(TUNNEL_WATCH_FILE, json.dumps({"enabled": enabled}))
+
+
+def _ssh_with_retry(cn: str, cmd: str, timeout: int = 25):
+    """router_ssh_exec with one retry after 20 s. Some districts have flaky
+    links: a single failed SSH attempt says little about the router."""
+    ok, out = router_ssh_exec(cn, cmd, timeout)
+    if ok:
+        return ok, out
+    time.sleep(20)
+    return router_ssh_exec(cn, cmd, timeout)
 
 _TUNNEL_START_CMD = (
     "grep -q 'tunnel.sh' /etc/storage/started_script.sh 2>/dev/null || "
@@ -1541,10 +1569,14 @@ def _tunnel_listening_ports():
 async def tunnel_watchdog(app):
     """Every 30 min: restart tunnels of online routers whose port is not up."""
     await asyncio.sleep(300)
-    reported_fail = set()
+    fail_count = {}    # cn -> passes in a row the router didn't answer SSH
+    fail_reported_at = {}  # cn -> when we last told the admin about it
     stuck_count = {}   # cn -> passes in a row: tunnel.sh running, port still down
     reported_stuck = set()
     while True:
+        if not tunnel_watch_enabled():
+            await asyncio.sleep(60)
+            continue
         try:
             routers = load_routers()
             online = get_online_clients() | {cn for cn, v in routers.items()
@@ -1557,7 +1589,7 @@ async def tunnel_watchdog(app):
                 started, autostart_fixed, failed = [], [], []
                 for cn in sorted(missing, key=_natural_key):
                     try:
-                        ok, out = await asyncio.to_thread(router_ssh_exec, cn, _TUNNEL_START_CMD, 25)
+                        ok, out = await asyncio.to_thread(_ssh_with_retry, cn, _TUNNEL_START_CMD, 25)
                     except Exception as e:
                         ok, out = False, str(e)
                     if ok and "AUTOSTART_FIXED" in out:
@@ -1575,8 +1607,15 @@ async def tunnel_watchdog(app):
                 stuck = [cn for cn, n in stuck_count.items() if n >= 2]
                 new_stuck = [cn for cn in stuck if cn not in reported_stuck]
                 reported_stuck = set(stuck)
-                new_fail = [cn for cn in failed if cn not in reported_fail]
-                reported_fail = {cn for cn in reported_fail if cn in missing} | set(failed)
+                # SSH failures: a flaky link drops a pass now and then. Report
+                # only after two passes in a row, and the same router at most
+                # once a day — the count resets as soon as it answers again.
+                fail_count = {cn: fail_count.get(cn, 0) + 1 for cn in failed}
+                now_s = time.time()
+                new_fail = [cn for cn, n in fail_count.items()
+                            if n >= 2 and now_s - fail_reported_at.get(cn, 0) > TUNNEL_WATCH_REPORT_GAP_S]
+                for cn in new_fail:
+                    fail_reported_at[cn] = now_s
                 if started or new_fail or new_stuck:
                     lines = ["🔗 <b>Сторож туннелей</b>"]
                     if started:
@@ -1586,7 +1625,7 @@ async def tunnel_watchdog(app):
                         lines.append(f"🔧 Заодно прописал автозапуск: "
                                      f"{', '.join(escape(c) for c in autostart_fixed)}")
                     if new_fail:
-                        lines.append(f"❌ Не смог зайти по SSH: "
+                        lines.append(f"📶 Не отвечает по SSH уже ~час (туннель не поднят): "
                                      f"{', '.join(escape(c) for c in new_fail)}")
                     if new_stuck:
                         lines.append(f"⚠️ Туннель запущен, но не подключается уже час: "
@@ -2036,7 +2075,8 @@ async def rtunnel_check_autostart(update: Update, context: ContextTypes.DEFAULT_
     msg = await safe_edit_text(q, context, f"🔍 Проверяю автозапуск туннеля...\n0/{total} (0%)")
     ok_count = 0       # autostart was present
     fixed_count = 0    # autostart was missing, fixed
-    fail_count = 0     # SSH error
+    fail_count = 0     # real errors (answered, but fix failed)
+    noanswer = []      # didn't answer SSH even after a retry — usually a flaky link
     not_running = 0    # process not running, started
     results = []  # (cn, status_emoji, detail)
     for i, (cn, r) in enumerate(sorted(targets, key=lambda x: _natural_key(x[0]))):
@@ -2056,12 +2096,12 @@ async def rtunnel_check_autostart(update: Update, context: ContextTypes.DEFAULT_
             "ps | grep -c '[t]unnel.sh' 2>/dev/null || echo '0'"
         )
         try:
-            ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
+            ok, out = await asyncio.to_thread(_ssh_with_retry, cn, cmd)
         except Exception:
             ok, out = False, "timeout"
         if not ok:
-            fail_count += 1
-            results.append((cn, "❌", "SSH ошибка"))
+            noanswer.append(cn)
+            results.append((cn, "📶", "не ответил по SSH (связь)"))
             continue
         # Parse
         has_autostart = False
@@ -2122,6 +2162,8 @@ async def rtunnel_check_autostart(update: Update, context: ContextTypes.DEFAULT_
         lines.append(f"🔧 Прописан автозапуск: <b>{fixed_count}</b>")
     if not_running:
         lines.append(f"▶️ Запущен процесс: <b>{not_running}</b>")
+    if noanswer:
+        lines.append(f"📶 Не ответили (связь, проверить позже): <b>{len(noanswer)}</b>")
     if fail_count:
         lines.append(f"❌ Ошибки: <b>{fail_count}</b>")
     # Show details for non-ok routers
@@ -8533,6 +8575,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await rtunnel_deploy_all(update, context)
     elif data == 'rt_check_autostart':
         await rtunnel_check_autostart(update, context)
+    elif data == 'rt_watch_toggle':
+        tunnel_watch_set(not tunnel_watch_enabled())
+        await rtunnel_menu(update, context)
     elif data == 'ssh_list':
         await ssh_list_routers(update, context)
     elif data == 'ssh_add':
@@ -13651,6 +13696,13 @@ HELP_TEXT = f"""
     🔍 Проверить автозапуск — найти роутеры, где
     туннель не прописан в автозапуске или не
     запущен, и исправить (с прогрессом и отчётом).
+    📶 = роутер не ответил даже со второй попытки
+    (обычно плохая связь), проверить позже.
+    🛡 Сторож туннелей вкл/выкл — раз в 30 мин
+    сам поднимает упавшие туннели онлайн-роутеров
+    и прописывает автозапуск. Если роутер не
+    отвечает по SSH 2 проверки подряд — сообщит,
+    но не чаще раза в сутки на роутер.
   • 🔑 Сменить пароль — изменить пароль на роутере
     (один / несколько / все активные)
     nvram set → commit → save → reboot
