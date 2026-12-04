@@ -8674,12 +8674,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('ssh_speed_run:'):
         cn = data[len('ssh_speed_run:'):]
         await _do_speedtest(update.callback_query, context, [cn])
+    elif data.startswith('ssh_speed_grp:'):
+        gid = data[len('ssh_speed_grp:'):]
+        online = get_online_clients()
+        g = load_ip_groups().get(gid, {})
+        targets = [cn for cn in sorted(g.get("routers", []), key=_natural_key) if cn in online]
+        if targets:
+            await _do_speedtest(update.callback_query, context, targets)
+        else:
+            await safe_edit_text(update.callback_query, context, "В группе нет онлайн роутеров.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_menu')]]))
     elif data.startswith('ssh_speed_isp:'):
         isp = data[len('ssh_speed_isp:'):]
         routers = load_routers()
         online = get_online_clients()
+        ipg = load_ip_groups()
         targets = [cn for cn in sorted(routers.keys(), key=_natural_key)
-                   if cn in online and routers[cn].get("isp") == isp]
+                   if cn in online and routers[cn].get("isp") == isp and not ip_group_of(cn, ipg)]
         if targets:
             await _do_speedtest(update.callback_query, context, targets)
         else:
@@ -10705,13 +10717,25 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb.append(
             [InlineKeyboardButton(f"📦 1 MB (быстро){size_mark(1)}", callback_data='ssh_speed_size:1'),
              InlineKeyboardButton(f"📦 5 MB (точно){size_mark(5)}", callback_data='ssh_speed_size:5')])
+    ipg = load_ip_groups()
+    # ISP buttons = routers that actually pull the ISP's IP (not in a group)
     isp_cnt = {isp: sum(1 for cn, r in routers.items()
-                        if cn in online and r.get("isp") == isp) for isp in ISP_LIST}
+                        if cn in online and r.get("isp") == isp and not ip_group_of(cn, ipg))
+               for isp in ISP_LIST}
+    grp_btns = []
+    for gid, g in sorted(ipg.items()):
+        n = sum(1 for cn in g.get("routers", []) if cn in online)
+        if g.get("routers"):
+            grp_btns.append(InlineKeyboardButton(f"👥 {g.get('name', gid)} ({n})",
+                                                 callback_data=f'ssh_speed_grp:{gid}'))
     kb += [
         [InlineKeyboardButton("🖥 Один роутер", callback_data='ssh_speed_one')],
         [InlineKeyboardButton("☑️ Несколько роутеров", callback_data='ssh_speed_multi')],
         [InlineKeyboardButton(f"🏢 АГТС ({isp_cnt['agts']})", callback_data='ssh_speed_isp:agts'),
          InlineKeyboardButton(f"📡 Телеком ({isp_cnt['telekom']})", callback_data='ssh_speed_isp:telekom')],
+    ]
+    kb += [grp_btns[i:i + 3] for i in range(0, len(grp_btns), 3)]
+    kb += [
         [InlineKeyboardButton(f"🌐 Все онлайн ({online_count})", callback_data='ssh_speed_all')],
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
@@ -10879,11 +10903,22 @@ def _speed_tables(rows: list, isp_of: dict) -> str:
     """Speed results as monospace tables, one per ISP, each with its own
     median and slowest router. Inside <pre> every column lines up; the
     emoji go last on the line so their width can't push the numbers."""
-    groups = [("agts", "🏢 АГТС"), ("telekom", "📡 Телеком"), ("", "Без ISP тега")]
+    ipg = load_ip_groups()
+    groups = [(f"g:{gid}", f"👥 {escape(g.get('name', gid))} · {escape(g.get('ip') or 'IP не задан')}")
+              for gid, g in sorted(ipg.items())]
+    groups += [("agts", "🏢 АГТС"), ("telekom", "📡 Телеком"), ("", "Без ISP тега")]
+
+    def _key(cn):
+        gid = ip_group_of(cn, ipg)
+        if gid:
+            return f"g:{gid}"
+        isp = isp_of.get(cn, "")
+        return isp if isp in ISP_LIST else ""
+
     name_w = min(max([len(r[0]) for r in rows] + [6]), 16)
     out = []
     for key, title in groups:
-        grp = [r for r in rows if (isp_of.get(r[0], "") if isp_of.get(r[0], "") in ISP_LIST else "") == key]
+        grp = [r for r in rows if _key(r[0]) == key]
         if not grp:
             continue
         lines = [f"{'роутер':<{name_w}}  {'скорость':>12}  {'CPU':>4}", "─" * (name_w + 22)]
