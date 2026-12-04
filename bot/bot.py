@@ -7347,12 +7347,15 @@ async def _reply_kb_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pptp_clients = load_pptp_clients()
     # Group by ISP
     isp_groups = {"agts": [], "telekom": [], "": []}
+    _ipg = load_ip_groups()
+    grp_entries = {}   # gid -> entries (group wins over ISP)
     cnt_online = cnt_offline = cnt_disabled = cnt_pptp = 0
     max_name = max((len(f[:-5]) for f in files), default=10)
     for f in files:
         name = f[:-5]
         r = routers.get(name, {})
         isp = r.get("isp", "")
+        gid = ip_group_of(name, _ipg)
         is_pptp = r.get("vpn_type") == "pptp"
         if is_pptp and name in online_names:
             switch_ts = r.get("vpn_type_ts", 0)
@@ -7378,10 +7381,15 @@ async def _reply_kb_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             cnt_offline += 1
             entry = f"🔴 <code>{padded}</code>"
-        if isp not in isp_groups:
-            isp_groups[isp] = []
-        isp_groups[isp].append(entry)
+        if gid:
+            grp_entries.setdefault(gid, []).append(entry + {"agts": " 🏢", "telekom": " 📡"}.get(isp, ""))
+        else:
+            isp_groups.setdefault(isp, []).append(entry)
     lines = ["<b>Статус всех ключей:</b>"]
+    for _gid in sorted(grp_entries):
+        _g = _ipg.get(_gid, {})
+        lines.append(f"\n<b>── 👥 {escape(_g.get('name', _gid))} · {escape(_g.get('ip') or 'IP не задан')} ({len(grp_entries[_gid])}) ──</b>")
+        lines.extend(grp_entries[_gid])
     isp_headers = {"agts": "🏢 АГТС", "telekom": "📡 Телеком", "": "🔹 Без ISP тега"}
     for isp_key in ["agts", "telekom", ""]:
         entries = isp_groups.get(isp_key, [])
@@ -7993,6 +8001,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pptp_clients = load_pptp_clients()
         # Group clients by ISP
         isp_groups = {"agts": [], "telekom": [], "": []}
+        _ipg = load_ip_groups()
+        grp_entries = {}   # gid -> entries (group wins over ISP)
         cnt_online = cnt_offline = cnt_disabled = cnt_pptp = 0
         _stats_routers_dirty = False
         # Find max name length for alignment
@@ -8001,6 +8011,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             name = f[:-5]
             r = routers.get(name, {})
             isp = r.get("isp", "")
+            gid = ip_group_of(name, _ipg)
             is_pptp = r.get("vpn_type") == "pptp"
             if is_pptp and name in online_names:
                 switch_ts = r.get("vpn_type_ts", 0)
@@ -8027,10 +8038,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 cnt_offline += 1
                 entry = f"🔴 <code>{padded}</code>"
-            if isp not in isp_groups:
-                isp_groups[isp] = []
-            isp_groups[isp].append(entry)
+            if gid:
+                grp_entries.setdefault(gid, []).append(entry + {"agts": " 🏢", "telekom": " 📡"}.get(isp, ""))
+            else:
+                isp_groups.setdefault(isp, []).append(entry)
         lines = ["<b>Статус всех ключей:</b>"]
+        for _gid in sorted(grp_entries):
+            _g = _ipg.get(_gid, {})
+            lines.append(f"\n<b>── 👥 {escape(_g.get('name', _gid))} · {escape(_g.get('ip') or 'IP не задан')} ({len(grp_entries[_gid])}) ──</b>")
+            lines.extend(grp_entries[_gid])
         isp_headers = {
             "agts": "🏢 АГТС",
             "telekom": "📡 Телеком",
