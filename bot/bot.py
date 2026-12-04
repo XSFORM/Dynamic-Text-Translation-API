@@ -4361,7 +4361,8 @@ async def force_ip_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Save new IP to both current_vpn_ip.txt and current_pptp_ip.txt
     old_ip = rr_read_file(RR_IP_FILE, "")
     rr_write_file(RR_IP_FILE, text + "\n")
-    rr_write_file(RR_PPTP_IP_FILE, text + "\n")
+    if auto_ip_state.get("pptp"):
+        rr_write_file(RR_PPTP_IP_FILE, text + "\n")
     rr_append_history(f"FORCE: {old_ip} -> {text}")
     context.user_data['force_ip_new'] = text
     context.user_data['force_ip_old'] = old_ip
@@ -4461,6 +4462,8 @@ async def _force_ip_execute(msg, targets, new_ip: str):
             ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
         else:
             # OpenVPN: sed the remote line in client.conf, restart
+            _peer_cmd = (f'nvram set vpnc_peer="{new_ip}" ; '
+                         if auto_ip_state.get("pptp") else '')
             cmd = (
                 f'CONF=/etc/openvpn/client/client.conf ; '
                 f'STOR=/etc/storage/openvpn/client/client.conf ; '
@@ -4472,8 +4475,8 @@ async def _force_ip_execute(msg, targets, new_ip: str):
                 f'sed -i "${{LNUM}}s|^remote .*|remote {new_ip} $PORT|" $CONF ; '
                 # Update storage config (survives reboot)
                 f'if [ -f "$STOR" ]; then sed -i "s|^remote [^ ]* |remote {new_ip} |" $STOR ; fi ; '
-                # Also update vpnc_peer so PPTP field stays current
-                f'nvram set vpnc_peer="{new_ip}" ; '
+                # vpnc_peer is the PPTP field — touch it only when PPTP is on
+                f'{_peer_cmd}'
                 f'mtd_storage.sh save 2>/dev/null ; '
                 f'NEW=$(grep "^remote " $CONF | head -n1) ; '
                 f'echo "OLD: $OLD" ; echo "NEW: $NEW" ; '
@@ -13854,6 +13857,10 @@ HELP_TEXT = f"""
   Скрипт определяет тип VPN (vpnc_type) и
   выбирает нужную логику автоматически.
   Padavan vpnc_type: 0=PPTP, 1=L2TP, 2=OpenVPN.
+  Пока в Авто IP «PPTP: 🔴» — бот не пишет
+  PPTP-файлы и не трогает поле «Remote VPN
+  Server» (vpnc_peer) на роутерах ни при какой
+  смене IP: меняется только OpenVPN.
 
 🔀 Переключатель VPN
   Переключение роутеров между OpenVPN и PPTP.
@@ -14203,10 +14210,23 @@ def _apply_isp_ip(isp: str, ip: str):
     """Point one ISP at `ip`: its VPN file, its PPTP file and the saved state."""
     _set_current_isp_ip(isp, ip)
     auto_ip_state[f"current_{isp}"] = ip
+    # PPTP file only when PPTP is on: routers copy it into vpnc_peer (the
+    # "Remote VPN Server" field) every run, so writing it with PPTP off
+    # silently rewrote that field on every OpenVPN router.
     pptp_file = ISP_PPTP_FILES.get(isp)
-    if pptp_file:
+    if pptp_file and auto_ip_state.get("pptp"):
         rr_write_file(pptp_file, ip + "\n")
     _save_auto_ip_state(auto_ip_state)
+
+
+def _replace_isp_current(old_ip: str, new_ip: str):
+    """A pool IP was replaced in place (same server, new address). Any ISP
+    that was pointing at the old address must follow, otherwise its routers
+    keep pulling the dead one. Previously only the general file was fixed."""
+    for isp in ISP_LIST:
+        if _get_current_isp_ip(isp) == old_ip:
+            _apply_isp_ip(isp, new_ip)
+            rr_append_history(f"ISP-{isp.upper()}: {old_ip} -> {new_ip} (замена IP в пуле)")
 
 
 def _prefer_shared(ordered: list, isp: str) -> list:
@@ -14696,7 +14716,9 @@ async def auto_ip_replace_receive(update: Update, context: ContextTypes.DEFAULT_
     current = rr_read_file(RR_IP_FILE, "").strip()
     if current == old_ip:
         rr_write_file(RR_IP_FILE, new_ip)
-        rr_write_file(RR_PPTP_IP_FILE, new_ip)
+        if auto_ip_state.get("pptp"):
+            rr_write_file(RR_PPTP_IP_FILE, new_ip)
+    _replace_isp_current(old_ip, new_ip)
     label = entry.get("label", "")
     name = f" ({label})" if label else ""
     await update.message.reply_text(
@@ -14762,18 +14784,13 @@ async def auto_ip_isp_set(update: Update, context: ContextTypes.DEFAULT_TYPE, is
     q = update.callback_query
     await q.answer()
     old_ip = _get_current_isp_ip(isp)
-    _set_current_isp_ip(isp, ip)
-    auto_ip_state[f"current_{isp}"] = ip
-    # Also write ISP-specific PPTP file
-    pptp_file = ISP_PPTP_FILES.get(isp)
-    if pptp_file:
-        rr_write_file(pptp_file, ip + "\n")
-    _save_auto_ip_state(auto_ip_state)
+    _apply_isp_ip(isp, ip)  # writes the PPTP file only when PPTP is on
     rr_append_history(f"ISP-{isp.upper()}: {old_ip} -> {ip}")
+    what = "VPN + PPTP" if auto_ip_state.get("pptp") else "VPN (PPTP выкл — не трогали)"
     await safe_edit_text(q, context,
         f"✅ <b>{ISP_NAMES.get(isp, isp)}</b> IP сменён:\n"
         f"<code>{old_ip}</code> → <code>{ip}</code>\n"
-        f"<i>Обновлено: VPN + PPTP ({ISP_NAMES.get(isp, isp)}). Общий IP не изменён.</i>",
+        f"<i>Обновлено: {what} ({ISP_NAMES.get(isp, isp)}). Общий IP не изменён.</i>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
@@ -16798,7 +16815,9 @@ async def wiz_aip_replace(update: Update, context: ContextTypes.DEFAULT_TYPE, ol
         current = rr_read_file(RR_IP_FILE, "").strip()
         if current == old_ip:
             rr_write_file(RR_IP_FILE, new_ip)
-            rr_write_file(RR_PPTP_IP_FILE, new_ip)
+            if auto_ip_state.get("pptp"):
+                rr_write_file(RR_PPTP_IP_FILE, new_ip)
+        _replace_isp_current(old_ip, new_ip)
         msg = f"✅ Авто IP обновлён:\n<code>{old_ip}</code> → <code>{new_ip}</code>"
     else:
         msg = f"IP <code>{old_ip}</code> не найден в пуле Авто IP."
