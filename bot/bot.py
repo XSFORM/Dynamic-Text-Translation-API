@@ -7485,15 +7485,20 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
         lines.append("Пул пуст.")
         return lines
     if isp_mode:
-        groups = {"agts": [], "telekom": [], "all": []}
+        groups = {"agts": [], "telekom": [], "all": [], "_grp": []}
+        g_ips = group_ips()
         for i, entry in enumerate(pool, 1):
             isp_tag = entry.get("isp", "all")
+            if entry["ip"] in g_ips:
+                isp_tag = "_grp"
             label = entry.get("label", "")
             isp_markers = []
             if entry["ip"] == auto_ip_state.get("current_agts"):
                 isp_markers.append("🏢")
             if entry["ip"] == auto_ip_state.get("current_telekom"):
                 isp_markers.append("📡")
+            if entry["ip"] in g_ips:
+                isp_markers.append(f"👥 {escape(g_ips[entry['ip']])}")
             marker = " " + "".join(isp_markers) if isp_markers else ""
             line = f"{i}. <code>{entry['ip']}</code> ({label}){marker}"
             groups.setdefault(isp_tag, []).append(line)
@@ -7506,6 +7511,9 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
         if groups.get("all"):
             lines.append("━━━ 🏢📡 <b>АГТС+Телеком</b> (общие) ━━━")
             lines.extend(groups["all"])
+        if groups.get("_grp"):
+            lines.append("━━━ 👥 <b>Закреплены за группами</b> ━━━")
+            lines.extend(groups["_grp"])
     else:
         for i, entry in enumerate(pool, 1):
             marker = " ◀️" if entry["ip"] == current_ip else ""
@@ -14509,7 +14517,9 @@ async def auto_ip_monitor(app):
                     current_ip = _get_current_isp_ip(isp)
                     if not current_ip:
                         continue
-                    isp_pool = _pool_for_isp(pool, isp)
+                    g_ips = group_ips()
+                    isp_pool = [e for e in _pool_for_isp(pool, isp)
+                                if e["ip"] not in g_ips or e["ip"] == current_ip]
                     if not isp_pool:
                         continue
                     new_ip, switch_reason = await _auto_ip_check_single(app, isp_pool, current_ip, isp)
@@ -14571,7 +14581,9 @@ async def auto_ip_monitor(app):
                 if not current_ip:
                     print("[auto_ip] current_ip empty, skip")
                     continue
-                new_ip, switch_reason = await _auto_ip_check_single(app, pool, current_ip, "")
+                g_ips = group_ips()
+                legacy_pool = [e for e in pool if e["ip"] not in g_ips or e["ip"] == current_ip]
+                new_ip, switch_reason = await _auto_ip_check_single(app, legacy_pool, current_ip, "")
                 if new_ip and switch_reason:
                     old_ip = current_ip
                     changed = []
@@ -14921,10 +14933,13 @@ async def auto_ip_switch_isp(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
     current = _get_current_isp_ip(isp)
     kb = []
+    g_ips = group_ips()
     for entry in avail:
         ip = entry["ip"]
         label = entry.get("label", "")
         marker = " ◀️ (текущий)" if ip == current else ""
+        if ip in g_ips:
+            marker += f" [👥 {g_ips[ip]}]"
         kb.append([InlineKeyboardButton(
             f"{ip} ({label}){marker}",
             callback_data=f"aip_isp_set:{isp}:{ip}")])
@@ -14975,6 +14990,16 @@ def load_ip_groups() -> dict:
 
 def save_ip_groups(groups: dict):
     atomic_write(IP_GROUPS_FILE, json.dumps(groups, ensure_ascii=False, indent=1))
+
+
+def group_ips() -> dict:
+    """{ip: group name} for IPs pinned to IP groups. Auto IP must not hand
+    these to a whole ISP — that would pile the load back onto one address."""
+    out = {}
+    for gid, g in load_ip_groups().items():
+        if g.get("ip"):
+            out[g["ip"]] = g.get("name", gid)
+    return out
 
 
 def ip_group_of(cn: str, groups: dict = None):
@@ -15410,7 +15435,8 @@ async def auto_ip_switch_both(update: Update, context: ContextTypes.DEFAULT_TYPE
     """Pick one shared (АГТС+Телеком) IP and put both ISPs on it."""
     q = update.callback_query
     pool = load_ip_pool()
-    shared = [e for e in pool if e.get("isp", "all") == "all"]
+    g_ips = group_ips()
+    shared = [e for e in pool if e.get("isp", "all") == "all" and e["ip"] not in g_ips]
     back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')]])
     if not shared:
         await safe_edit_text(q, context,
