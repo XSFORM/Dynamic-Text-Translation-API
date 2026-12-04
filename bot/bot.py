@@ -10732,13 +10732,12 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
     cancel_kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⏹ Отмена", callback_data=f"ssh_speed_cancel:{cancel_key}")]
     ])
-    results = []
-    speeds = []
+    rows = []   # (cn, mbps or None, short status for failures)
     isp_of = {cn: r.get("isp", "") for cn, r in load_routers().items()}
     done = 0
     for cn in targets:
         if context.user_data.get(cancel_key):
-            results.append(f"⏹ <b>{cn}</b>: отменено")
+            rows.append((cn, None, "отменено"))
             done += 1
             continue
         try:
@@ -10747,7 +10746,6 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
                 parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
-        start_t = time.time()
         try:
             ok, out = await asyncio.wait_for(
                 asyncio.to_thread(router_ssh_exec, cn, cmd, SPEED_SECONDS + 20),
@@ -10756,48 +10754,65 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             ok, out = False, "таймаут"
         except Exception as e:
             ok, out = False, str(e)[:80]
-        elapsed_s = int(time.time() - start_t)
-        mbps, speed_txt = _parse_speed(out) if ok else (0.0, out or "ошибка")
-        isp_icon = {"agts": "🏢 ", "telekom": "📡 "}.get(isp_of.get(cn, ""), "")
-        if ok and mbps > 0:
-            speeds.append((cn, mbps))
-            results.append(f"{_speed2_emoji(mbps)} {isp_icon}<b>{cn}</b>: {speed_txt} ({elapsed_s}с)")
+        if ok:
+            mbps, _txt = _parse_speed(out)
+            rows.append((cn, mbps, ""))
         else:
-            results.append(f"🐌 {isp_icon}<b>{cn}</b>: {escape(str(speed_txt)[:60])} ({elapsed_s}с)")
+            low = (out or "").lower()
+            reason = ("таймаут" if "таймаут" in low or "timeout" in low
+                      else "авторизация" if "авториз" in low
+                      else "не отвечает")
+            rows.append((cn, None, reason))
         done += 1
         if context.user_data.get(cancel_key):
             for rest in targets[targets.index(cn) + 1:]:
-                results.append(f"⏹ <b>{rest}</b>: отменено")
+                rows.append((rest, None, "отменено"))
                 done += 1
             break
     context.user_data.pop(cancel_key, None)
-    report = "\n".join(results)
-
-    def _median(vals):
-        vals = sorted(vals)
-        n = len(vals)
-        return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
-
-    summary = ""
-    if len(speeds) >= 2:
-        worst_cn, worst_mbps = min(speeds, key=lambda x: x[1])
-        summary = (f"\n\nСередина по парку: <b>{_speed2_human(_median([m for _, m in speeds]))}</b>")
-        # Per-ISP medians — only when the run actually mixes both providers
-        by_isp = {}
-        for cn, m in speeds:
-            by_isp.setdefault(isp_of.get(cn, ""), []).append(m)
-        if len([k for k in by_isp if k in ISP_LIST]) >= 2:
-            for isp, icon in (("agts", "🏢"), ("telekom", "📡")):
-                if by_isp.get(isp):
-                    summary += (f"\n  {icon} {ISP_NAMES[isp]}: <b>{_speed2_human(_median(by_isp[isp]))}</b>"
-                                f" ({len(by_isp[isp])} роут.)")
-        summary += f"\nМедленнее всех: <b>{escape(worst_cn)}</b> — {_speed2_human(worst_mbps)}"
     text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
-            f"Закачка {SPEED_SECONDS}с через тоннель ({backend_vpn_ip})\n\n{report}{summary}")
+            f"Закачка {SPEED_SECONDS}с через тоннель ({backend_vpn_ip})\n"
+            + _speed_tables(rows, isp_of))
     if len(text) > 4000:
         text = text[:3990] + "\n..."
     await msg.edit_text(text, parse_mode="HTML")
 
+
+def _speed_median(vals):
+    vals = sorted(vals)
+    n = len(vals)
+    return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+
+
+def _speed_tables(rows: list, isp_of: dict) -> str:
+    """Speed results as monospace tables, one per ISP, each with its own
+    median and slowest router. Inside <pre> every column lines up; the
+    emoji go last on the line so their width can't push the numbers."""
+    groups = [("agts", "🏢 АГТС"), ("telekom", "📡 Телеком"), ("", "Без ISP тега")]
+    name_w = min(max([len(r[0]) for r in rows] + [6]), 16)
+    out = []
+    for key, title in groups:
+        grp = [r for r in rows if (isp_of.get(r[0], "") if isp_of.get(r[0], "") in ISP_LIST else "") == key]
+        if not grp:
+            continue
+        lines = [f"{'роутер':<{name_w}}  {'скорость':>12}", "─" * (name_w + 16)]
+        for cn, mbps, why in grp:
+            name = cn if len(cn) <= name_w else cn[:name_w - 1] + "…"
+            if mbps is None:
+                lines.append(f"{name:<{name_w}}  {why[:12]:>12}  🔴")
+            else:
+                lines.append(f"{name:<{name_w}}  {_speed2_human(mbps):>12}  {_speed2_emoji(mbps) if mbps > 0 else '🐌'}")
+        measured = [(cn, m) for cn, m, _ in grp if m is not None and m > 0]
+        block = f"\n<b>{title}</b> ({len(grp)})\n<pre>{escape(chr(10).join(lines))}</pre>"
+        if measured:
+            worst = min(measured, key=lambda x: x[1])
+            block += (f"Середина: <b>{_speed2_human(_speed_median([m for _, m in measured]))}</b>"
+                      f" · медленнее всех: <b>{escape(worst[0])}</b> — {_speed2_human(worst[1])}")
+        failed = len(grp) - len(measured)
+        if failed:
+            block += f"\n<i>Без замера: {failed}</i>"
+        out.append(block)
+    return "\n".join(out)
 
 def _backend_vpn_ip() -> str:
     """Backend's address inside the tunnel — that's what routers pull from."""
