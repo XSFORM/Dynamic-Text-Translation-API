@@ -10581,7 +10581,8 @@ def _ensure_speedtest_file(size_mb: int = 5):
 SPEED_SECONDS = 8          # measured window on the router
 SPEED_BIG_FILE = "/var/www/html/speedtest_big.bin"
 SPEED_BIG_MB = 24          # 10 Мбит × 8 с ≈ 10 МБ, so this never runs out
-SPEED_STREAMS = 4          # parallel connections; one alone reads far too low
+SPEED_STREAMS = 6          # parallel connections; one alone reads far too low
+SPEED_WARMUP = 3           # seconds of ramp-up thrown away before measuring
 
 
 def _ensure_speedtest_big():
@@ -10595,46 +10596,36 @@ def _ensure_speedtest_big():
 
 
 def _speed_timed_cmd(url: str, seconds: int) -> str:
-    """Shell for the router: pull for `seconds`, report the rate.
+    """Shell for the router: load the tunnel, then read how fast it moves.
 
-    curl stops at --max-time and still prints speed_download, so exit
-    code 28 is the normal outcome here, not a failure. Where curl is
-    missing we pipe wget through wc -c: same idea, and nothing touches
-    the router's flash or RAM.
+    Measured the way browser speed tests do it:
+      * several connections at once (one TCP flow never fills this path);
+      * the first SPEED_WARMUP seconds are thrown away — on a far front
+        (Virginia, ~400 ms ping) each flow ramps up once per round trip, and
+        averaging the ramp-up read 0.6 Мбит/с where Ookla showed 5.6;
+      * the result comes from the tunnel interface's RX counter, not from
+        what our downloads received. That counts ALL traffic in the tunnel,
+        the customers' included, so on a busy router it shows the tunnel's
+        real throughput instead of the "leftovers" our own pull got.
+    Raw counters are printed and the maths is done in Python: BusyBox
+    arithmetic can be 32-bit and the counters wrap at 4 GB on these kernels.
+    No `timeout`, no `seq`: BusyBox on Padavan lacks one or the other.
     """
-    # No `timeout` here on purpose: BusyBox on Padavan wants `timeout -t 8`
-    # while coreutils wants `timeout 8`, and guessing wrong makes it try to
-    # run a program called "8" — which is what returned 0 bytes instantly.
-    # Backgrounding wget and killing it after N seconds works on both.
-    # Output goes through a pipe into wc -c, so nothing is written to the
-    # router's RAM or flash.
-    # Several connections at once, like browser speed tests ("Multi" in
-    # Ookla). On the Milan -> Turkmenistan path a single TCP connection
-    # never gets up to speed: an idle office read 0.3-0.6 while the line
-    # really does ~4.5. Diagnostics showed 4 parallel connections land on
-    # the real figure. Each stream writes only its byte count into /tmp,
-    # a few bytes, so nothing big touches the router's RAM or flash.
-    ids = " ".join(str(i) for i in range(1, SPEED_STREAMS + 1))  # no `seq` on BusyBox
-    # CPU load in the second BEFORE we start pulling: that is the load from
-    # the customer's own traffic. A weak router at 90%+ is busy encrypting
-    # for its users and our test only gets the leftovers, so its result
-    # says "free right now", not "how good is the line" (seen on anna-ofis:
-    # bot 0.4 Мбит/с, the customer's own test 5 Мбит/с).
+    ids = " ".join(str(i) for i in range(1, SPEED_STREAMS + 1))
+    # CPU load in the second BEFORE we start pulling — the customers' load.
     cpu = ("A=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
            "sleep 1; "
            "B=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
            "echo \"CPU:$A,$B\"; ")
     return (
         cpu +
-        f'if command -v curl >/dev/null 2>&1; then G="curl -s"; '
-        f'else G="wget -q -O -"; fi; '
-        f'for i in {ids}; do '
-        f'( {{ $G "{url}" 2>/dev/null & WP=$!; sleep {seconds}; '
-        f'kill $WP 2>/dev/null; }} | wc -c > /tmp/_spd_$i ) & '
-        f'done; wait; '
-        f'T=0; for i in {ids}; do v=$(cat /tmp/_spd_$i 2>/dev/null); '
-        f'T=$((T + ${{v:-0}})); rm -f /tmp/_spd_$i; done; '
-        f'echo "wget_time:{seconds}:$T"'
+        'IF=tun0; [ -d /sys/class/net/tun0 ] || IF=ppp0; '
+        'rx() { sed -n "s/^ *$IF: *//p" /proc/net/dev | awk \'{print $1}\'; }; '
+        f'if command -v curl >/dev/null 2>&1; then G="curl -s"; else G="wget -q -O -"; fi; '
+        f'P=""; for i in {ids}; do $G "{url}" >/dev/null 2>&1 & P="$P $!"; done; '
+        f'sleep {SPEED_WARMUP}; R1=$(rx); sleep {seconds}; R2=$(rx); '
+        f'kill $P 2>/dev/null; '
+        f'echo "rx:{seconds}:${{R1:-x}}:${{R2:-x}}"'
     )
 
 
@@ -10646,6 +10637,17 @@ def _parse_speed(output: str) -> Tuple[float, str]:
         lines = output.strip().split("\n")
         for line in reversed(lines):
             line = line.strip()
+            # tunnel counter: "rx:SECONDS:RX_BEFORE:RX_AFTER"
+            if line.startswith("rx:"):
+                parts = line.split(":")
+                secs = float(parts[1])
+                if len(parts) < 4 or not parts[2].isdigit() or not parts[3].isdigit():
+                    return 0.0, "нет туннеля"
+                delta = int(parts[3]) - int(parts[2])
+                if delta < 0:              # 32-bit counter wrapped
+                    delta += 1 << 32
+                mbps = delta * 8 / secs / 1_000_000
+                return mbps, (f"{mbps:.0f} Мбит/с" if mbps >= 10 else f"{mbps:.1f} Мбит/с")
             # timed curl: "curl:BYTES_PER_SEC:SECONDS"
             if line.startswith("curl:"):
                 parts = line.split(":")
@@ -10740,7 +10742,8 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
     if method == 'timed':
-        descr = (f"Метод: <b>по времени</b> — {SPEED_SECONDS} сек закачки\n"
+        descr = (f"Метод: <b>по времени</b> — прогрев {SPEED_WARMUP}с + замер {SPEED_SECONDS}с, "
+                 f"{SPEED_STREAMS} потоков\n"
                  f"🎯 Одинаково честно на слабом и быстром канале")
     else:
         descr = (f"Метод: <b>по файлу</b> {size_mb} MB через тоннель\n"
@@ -10842,14 +10845,14 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             continue
         try:
             await msg.edit_text(
-                f"📶 <b>{cn}</b> — качает {SPEED_SECONDS}с...\n({done}/{total} готово)",
+                f"📶 <b>{cn}</b> — замер ~{SPEED_WARMUP + SPEED_SECONDS + 1}с...\n({done}/{total} готово)",
                 parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
         try:
             ok, out = await asyncio.wait_for(
-                asyncio.to_thread(router_ssh_exec, cn, cmd, SPEED_SECONDS + 20),
-                timeout=SPEED_SECONDS + 30)
+                asyncio.to_thread(router_ssh_exec, cn, cmd, SPEED_SECONDS + SPEED_WARMUP + 20),
+                timeout=SPEED_SECONDS + SPEED_WARMUP + 30)
         except asyncio.TimeoutError:
             ok, out = False, "таймаут"
         except Exception as e:
@@ -10871,7 +10874,8 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             break
     context.user_data.pop(cancel_key, None)
     text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
-            f"Закачка {SPEED_SECONDS}с через тоннель ({backend_vpn_ip})\n"
+            f"Скорость туннеля: прогрев {SPEED_WARMUP}с + замер {SPEED_SECONDS}с, "
+            f"{SPEED_STREAMS} потоков ({backend_vpn_ip})\n"
             + _speed_tables(rows, isp_of))
     if len(text) > 4000:
         text = text[:3990] + "\n..."
@@ -10944,8 +10948,8 @@ def _speed_tables(rows: list, isp_of: dict) -> str:
         if failed:
             block += f"\n<i>Без замера: {failed}</i>"
         if busy_here:
-            block += (f"\n<i>🔥 роутер был занят (процессор ≥{SPEED_BUSY_CPU}%) — "
-                      f"результат занижен, это свободный остаток, а не качество линии</i>")
+            block += (f"\n<i>🔥 процессор роутера был занят (≥{SPEED_BUSY_CPU}%) ещё до замера — "
+                      f"скорость туннеля может упираться в сам роутер, а не в линию</i>")
         out.append(block)
     return "\n".join(out)
 
@@ -13874,12 +13878,15 @@ HELP_TEXT = f"""
     В общем прогоне — середина отдельно по
     каждому провайдеру.
     Колонка CPU — загрузка процессора роутера
-    перед замером. 🔥 = ≥70%: роутер занят
-    трафиком клиентов, замер показывает только
-    свободный остаток, а не качество линии.
-    «По времени» (по умолчанию) — роутер 8 сек
-    качает в 4 потока, честно и на слабом, и на
-    быстром канале. «По файлу» — старый способ
+    перед замером. 🔥 = ≥70%: скорость туннеля
+    может упираться в сам роутер, а не в линию.
+    «По времени» (по умолчанию) — как браузерные
+    тесты: 6 потоков, первые 3 сек (разгон)
+    отбрасываются, потом 8 сек замера по счётчику
+    туннеля tun0. Считается ВЕСЬ трафик туннеля,
+    включая клиентов — это реальная скорость
+    туннеля, а не остаток. Дальний фронт (большой
+    пинг) больше не занижает результат. «По файлу» — старый способ
     (1 / 5 МБ) для сравнения. Итог: середина по
     парку и самый медленный роутер.
   • Лечение — удалить скрипт с роутера насовсем
