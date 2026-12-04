@@ -14109,8 +14109,10 @@ HELP_TEXT = f"""
     Роутеры подхватывают IP группы сразу после
     сохранения (бот заходит по SSH), а смену IP
     группы — в течение 5 минут.
-    🔁 Применить на роутеры — повторить для
-    тех, кто был оффлайн.
+    Кто был оффлайн — бот запомнит и применит
+    сам, когда роутер появится в сети (проверка
+    раз в 5 мин), и напишет об этом.
+    🔁 Применить на роутеры — повторить вручную.
     🗑 Удалить группу — роутеры вернутся на
     IP своего провайдера.
   Источник IP роутер хранит в файле
@@ -15038,6 +15040,73 @@ def _ip_source_shell(cn: str, groups: dict = None) -> str:
     )
 
 
+IP_SRC_PENDING_FILE = "/root/monitor_bot/ip_src_pending.json"
+
+
+def _ipsrc_pending_load() -> list:
+    try:
+        with open(IP_SRC_PENDING_FILE) as f:
+            return list(json.load(f))
+    except Exception:
+        return []
+
+
+def _ipsrc_pending_update(ok: list, bad: list):
+    """Remember routers whose IP source could not be applied (offline), so
+    the watcher applies it when they come back. Successful ones drop out."""
+    cur = set(_ipsrc_pending_load())
+    cur = (cur - set(ok)) | set(bad)
+    atomic_write(IP_SRC_PENDING_FILE, json.dumps(sorted(cur)))
+
+
+def _ipsrc_push_cmd(cn: str, groups: dict) -> str:
+    return (_ip_source_shell(cn, groups) +
+            "mtd_storage.sh save >/dev/null 2>&1 && echo SRC_OK ; "
+            "( sleep 2 ; /etc/storage/update_script.sh >/dev/null 2>&1 ) >/dev/null 2>&1 &")
+
+
+async def ipsrc_pending_watcher(app):
+    """Every 5 min: apply the IP source to routers that were offline when a
+    group was changed. Without this a router switched on later keeps its old
+    source and cron pulls the wrong IP (seen on ASTU)."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            pending = _ipsrc_pending_load()
+            if pending:
+                routers = load_routers()
+                online = get_online_clients() | {cn for cn, v in routers.items()
+                                                 if v.get("vpn_type") == "pptp"}
+                groups = load_ip_groups()
+                ok_names, gone = [], []
+                for cn in pending:
+                    if cn not in routers:
+                        gone.append(cn)
+                        continue
+                    if cn not in online:
+                        continue
+                    try:
+                        ok, out = await asyncio.to_thread(router_ssh_exec, cn, _ipsrc_push_cmd(cn, groups), 25)
+                    except Exception:
+                        ok, out = False, ""
+                    if ok and "SRC_OK" in out:
+                        ok_names.append(cn)
+                if ok_names or gone:
+                    _ipsrc_pending_update(ok_names + gone, [])
+                if ok_names:
+                    lines = []
+                    for cn in ok_names:
+                        gid = ip_group_of(cn, groups)
+                        where = f"группа {groups[gid].get('name', gid)}" if gid else "IP провайдера"
+                        lines.append(f"  • <b>{escape(cn)}</b> → {escape(where)}")
+                    await app.bot.send_message(ADMIN_ID,
+                        "👥 <b>Появились в сети — источник IP применён:</b>\n" + "\n".join(lines),
+                        parse_mode="HTML")
+        except Exception as e:
+            logger.warning("ipsrc_pending_watcher: %s", e)
+        await asyncio.sleep(300)
+
+
 async def _ipg_push(q, context, cns: list, title: str) -> tuple:
     """Apply IP sources to routers over SSH, with a progress line.
     Runs the script in the background right away, so the router picks up
@@ -15051,9 +15120,7 @@ async def _ipg_push(q, context, cns: list, title: str) -> tuple:
                                  parse_mode="HTML")
         except Exception:
             pass
-        cmd = (_ip_source_shell(cn, groups) +
-               "mtd_storage.sh save >/dev/null 2>&1 && echo SRC_OK ; "
-               "( sleep 2 ; /etc/storage/update_script.sh >/dev/null 2>&1 ) >/dev/null 2>&1 &")
+        cmd = _ipsrc_push_cmd(cn, groups)
         try:
             ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd, 25)
         except Exception as e:
@@ -15062,12 +15129,13 @@ async def _ipg_push(q, context, cns: list, title: str) -> tuple:
             ok_names.append(cn)
         else:
             bad.append(cn)
+    _ipsrc_pending_update(ok_names, bad)
     lines = []
     if ok_names:
         lines.append(f"✅ Применено: {', '.join(escape(c) for c in ok_names)}")
     if bad:
-        lines.append(f"❌ Не удалось (оффлайн / SSH): {', '.join(escape(c) for c in bad)}\n"
-                     f"<i>Применится при следующем «Применить на роутеры» или деплое.</i>")
+        lines.append(f"⏳ Не ответили (оффлайн / SSH): {', '.join(escape(c) for c in bad)}\n"
+                     f"<i>Бот применит сам, как только они появятся в сети, и напишет.</i>")
     return "\n".join(lines), bad
 
 
@@ -18652,6 +18720,7 @@ def main():
     loop.create_task(lag_notify_monitor(app))
     loop.create_task(time_file_writer(app))
     loop.create_task(tunnel_watchdog(app))
+    loop.create_task(ipsrc_pending_watcher(app))
     app.run_polling()
 
 if __name__ == '__main__':
