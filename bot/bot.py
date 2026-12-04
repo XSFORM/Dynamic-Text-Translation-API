@@ -10537,7 +10537,17 @@ def _speed_timed_cmd(url: str, seconds: int) -> str:
     # the real figure. Each stream writes only its byte count into /tmp,
     # a few bytes, so nothing big touches the router's RAM or flash.
     ids = " ".join(str(i) for i in range(1, SPEED_STREAMS + 1))  # no `seq` on BusyBox
+    # CPU load in the second BEFORE we start pulling: that is the load from
+    # the customer's own traffic. A weak router at 90%+ is busy encrypting
+    # for its users and our test only gets the leftovers, so its result
+    # says "free right now", not "how good is the line" (seen on anna-ofis:
+    # bot 0.4 Мбит/с, the customer's own test 5 Мбит/с).
+    cpu = ("A=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
+           "sleep 1; "
+           "B=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
+           "echo \"CPU:$A,$B\"; ")
     return (
+        cpu +
         f'if command -v curl >/dev/null 2>&1; then G="curl -s"; '
         f'else G="wget -q -O -"; fi; '
         f'for i in {ids}; do '
@@ -10732,12 +10742,12 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
     cancel_kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⏹ Отмена", callback_data=f"ssh_speed_cancel:{cancel_key}")]
     ])
-    rows = []   # (cn, mbps or None, short status for failures)
+    rows = []   # (cn, mbps or None, short status for failures, cpu busy % or None)
     isp_of = {cn: r.get("isp", "") for cn, r in load_routers().items()}
     done = 0
     for cn in targets:
         if context.user_data.get(cancel_key):
-            rows.append((cn, None, "отменено"))
+            rows.append((cn, None, "отменено", None))
             done += 1
             continue
         try:
@@ -10756,17 +10766,17 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             ok, out = False, str(e)[:80]
         if ok:
             mbps, _txt = _parse_speed(out)
-            rows.append((cn, mbps, ""))
+            rows.append((cn, mbps, "", _parse_cpu_busy(out)))
         else:
             low = (out or "").lower()
             reason = ("таймаут" if "таймаут" in low or "timeout" in low
                       else "авторизация" if "авториз" in low
                       else "не отвечает")
-            rows.append((cn, None, reason))
+            rows.append((cn, None, reason, None))
         done += 1
         if context.user_data.get(cancel_key):
             for rest in targets[targets.index(cn) + 1:]:
-                rows.append((rest, None, "отменено"))
+                rows.append((rest, None, "отменено", None))
                 done += 1
             break
     context.user_data.pop(cancel_key, None)
@@ -10776,6 +10786,21 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
     if len(text) > 4000:
         text = text[:3990] + "\n..."
     await msg.edit_text(text, parse_mode="HTML")
+
+
+SPEED_BUSY_CPU = 70   # % — above this the result is "leftovers", not the line
+
+
+def _parse_cpu_busy(out: str):
+    """Busy % from the 'CPU:total1,idle1,total2,idle2' line, or None."""
+    m = re.search(r"CPU:(\d+),(\d+),(\d+),(\d+)", out or "")
+    if not m:
+        return None
+    t1, i1, t2, i2 = map(int, m.groups())
+    dt, di = t2 - t1, i2 - i1
+    if dt <= 0:
+        return None
+    return max(0, min(100, round(100 * (dt - di) / dt)))
 
 
 def _speed_median(vals):
@@ -10795,14 +10820,20 @@ def _speed_tables(rows: list, isp_of: dict) -> str:
         grp = [r for r in rows if (isp_of.get(r[0], "") if isp_of.get(r[0], "") in ISP_LIST else "") == key]
         if not grp:
             continue
-        lines = [f"{'роутер':<{name_w}}  {'скорость':>12}", "─" * (name_w + 16)]
-        for cn, mbps, why in grp:
+        lines = [f"{'роутер':<{name_w}}  {'скорость':>12}  {'CPU':>4}", "─" * (name_w + 22)]
+        busy_here = False
+        for cn, mbps, why, cpu in grp:
             name = cn if len(cn) <= name_w else cn[:name_w - 1] + "…"
+            cpu_txt = f"{cpu}%" if cpu is not None else "—"
             if mbps is None:
-                lines.append(f"{name:<{name_w}}  {why[:12]:>12}  🔴")
+                lines.append(f"{name:<{name_w}}  {why[:12]:>12}  {'':>4}  🔴")
             else:
-                lines.append(f"{name:<{name_w}}  {_speed2_human(mbps):>12}  {_speed2_emoji(mbps) if mbps > 0 else '🐌'}")
-        measured = [(cn, m) for cn, m, _ in grp if m is not None and m > 0]
+                mark = _speed2_emoji(mbps) if mbps > 0 else '🐌'
+                if cpu is not None and cpu >= SPEED_BUSY_CPU:
+                    mark += "🔥"
+                    busy_here = True
+                lines.append(f"{name:<{name_w}}  {_speed2_human(mbps):>12}  {cpu_txt:>4}  {mark}")
+        measured = [(cn, m) for cn, m, _, _ in grp if m is not None and m > 0]
         block = f"\n<b>{title}</b> ({len(grp)})\n<pre>{escape(chr(10).join(lines))}</pre>"
         if measured:
             worst = min(measured, key=lambda x: x[1])
@@ -10811,6 +10842,9 @@ def _speed_tables(rows: list, isp_of: dict) -> str:
         failed = len(grp) - len(measured)
         if failed:
             block += f"\n<i>Без замера: {failed}</i>"
+        if busy_here:
+            block += (f"\n<i>🔥 роутер был занят (процессор ≥{SPEED_BUSY_CPU}%) — "
+                      f"результат занижен, это свободный остаток, а не качество линии</i>")
         out.append(block)
     return "\n".join(out)
 
@@ -13738,6 +13772,10 @@ HELP_TEXT = f"""
     📡 Телеком / все (по ISP тегу роутера).
     В общем прогоне — середина отдельно по
     каждому провайдеру.
+    Колонка CPU — загрузка процессора роутера
+    перед замером. 🔥 = ≥70%: роутер занят
+    трафиком клиентов, замер показывает только
+    свободный остаток, а не качество линии.
     «По времени» (по умолчанию) — роутер 8 сек
     качает в 4 потока, честно и на слабом, и на
     быстром канале. «По файлу» — старый способ
