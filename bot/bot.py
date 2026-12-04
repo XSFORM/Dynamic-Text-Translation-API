@@ -4462,8 +4462,9 @@ async def _force_ip_execute(msg, targets, new_ip: str):
             ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
         else:
             # OpenVPN: sed the remote line in client.conf, restart
-            _peer_cmd = (f'nvram set vpnc_peer="{new_ip}" ; '
-                         if auto_ip_state.get("pptp") else '')
+            # vpnc_peer is OpenVPN's primary remote on these builds — keep it
+            # equal to the OpenVPN IP, whatever the PPTP toggle says.
+            _peer_cmd = f'nvram set vpnc_peer="{new_ip}" ; '
             cmd = (
                 f'CONF=/etc/openvpn/client/client.conf ; '
                 f'STOR=/etc/storage/openvpn/client/client.conf ; '
@@ -4475,7 +4476,6 @@ async def _force_ip_execute(msg, targets, new_ip: str):
                 f'sed -i "${{LNUM}}s|^remote .*|remote {new_ip} $PORT|" $CONF ; '
                 # Update storage config (survives reboot)
                 f'if [ -f "$STOR" ]; then sed -i "s|^remote [^ ]* |remote {new_ip} |" $STOR ; fi ; '
-                # vpnc_peer is the PPTP field — touch it only when PPTP is on
                 f'{_peer_cmd}'
                 f'mtd_storage.sh save 2>/dev/null ; '
                 f'NEW=$(grep "^remote " $CONF | head -n1) ; '
@@ -13986,10 +13986,13 @@ HELP_TEXT = f"""
   Скрипт определяет тип VPN (vpnc_type) и
   выбирает нужную логику автоматически.
   Padavan vpnc_type: 0=PPTP, 1=L2TP, 2=OpenVPN.
-  Пока в Авто IP «PPTP: 🔴» — бот не пишет
-  PPTP-файлы и не трогает поле «Remote VPN
-  Server» (vpnc_peer) на роутерах ни при какой
-  смене IP: меняется только OpenVPN.
+  ⚠️ Поле «Remote VPN Server» (vpnc_peer) на
+  этих прошивках — ГЛАВНЫЙ адрес и для OpenVPN.
+  Скрипт роутера синхронизирует поле из того же
+  файла, что и OpenVPN (группы / провайдера),
+  поэтому поле и расширенная конфигурация всегда
+  совпадают. Свой PPTP-файл — только у роутеров,
+  которые реально работают по PPTP.
 
 🔀 Переключатель VPN
   Переключение роутеров между OpenVPN и PPTP.
@@ -14986,9 +14989,17 @@ def ip_group_file(gid: str) -> str:
 
 def router_ip_source(cn: str, groups: dict = None) -> tuple:
     """(vpn_path, pptp_path) this router should pull, as URL paths.
-    Group wins over ISP tag; PPTP always follows the ISP tag."""
+
+    Group wins over ISP tag. On these Padavan builds the "Remote VPN Server"
+    field (vpnc_peer) is the PRIMARY remote for OpenVPN too — the script
+    syncs that field from the PPTP source. So for OpenVPN routers the PPTP
+    source must be the very same file as the VPN source, or OpenVPN keeps
+    connecting to whatever the PPTP file says (seen: group IP in the
+    extended config, but the tunnel sitting on an АГТС address from the
+    field). Only real PPTP routers keep their own PPTP file."""
     routers = load_routers()
-    isp = routers.get(cn, {}).get("isp", "")
+    r = routers.get(cn, {})
+    isp = r.get("isp", "")
     isp_vpn = {"agts": "/current_vpn_ip_agts.txt", "telekom": "/current_vpn_ip_telekom.txt"}
     isp_pptp = {"agts": "/current_pptp_ip_agts.txt", "telekom": "/current_pptp_ip_telekom.txt"}
     vpn = isp_vpn.get(isp, "/current_vpn_ip.txt")
@@ -14996,6 +15007,8 @@ def router_ip_source(cn: str, groups: dict = None) -> tuple:
     gid = ip_group_of(cn, groups)
     if gid:
         vpn = f"/current_vpn_ip_g_{gid}.txt"
+    if r.get("vpn_type") != "pptp":
+        pptp = vpn
     return vpn, pptp
 
 
@@ -15007,11 +15020,20 @@ def _ip_source_shell(cn: str, groups: dict = None) -> str:
     routers still on v8 follow too. Replaces the old ISP sed, which only
     worked on a pristine script and was lost on every self-update."""
     vpn, pptp = router_ip_source(cn, groups)
+    # The script only syncs vpnc_peer when the IP changes, so a router whose
+    # extended config already matches would keep a stale field forever. We
+    # know the target IP here, so set the field right away (OpenVPN routers).
+    peer = ""
+    if pptp == vpn:
+        ip = rr_read_file("/var/www/html" + vpn, "").strip().split(":")[0]
+        if ip and is_valid_host(ip):
+            peer = f'nvram set vpnc_peer="{ip}" ; nvram commit >/dev/null 2>&1 ; '
     return (
+        peer +
         f"printf '%s\\n%s\\n' '{vpn}' '{pptp}' > /etc/storage/rr_ip_source ; "
-        f"sed -i 's|^SOURCE_PATH=\"/current_vpn_ip[A-Za-z0-9_]*\\.txt\"|SOURCE_PATH=\"{vpn}\"|' "
+        f"sed -i 's|^SOURCE_PATH=\"/current_[a-z]*_ip[A-Za-z0-9_]*\\.txt\"|SOURCE_PATH=\"{vpn}\"|' "
         f"/etc/storage/update_script.sh ; "
-        f"sed -i 's|^PPTP_SOURCE_PATH=\"/current_pptp_ip[A-Za-z0-9_]*\\.txt\"|PPTP_SOURCE_PATH=\"{pptp}\"|' "
+        f"sed -i 's|^PPTP_SOURCE_PATH=\"/current_[a-z]*_ip[A-Za-z0-9_]*\\.txt\"|PPTP_SOURCE_PATH=\"{pptp}\"|' "
         f"/etc/storage/update_script.sh ; "
     )
 

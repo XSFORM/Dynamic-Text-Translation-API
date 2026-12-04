@@ -101,7 +101,9 @@ if [ -s "$IP_SOURCE_FILE" ]; then
   _src_vpn=$(sed -n '1p' "$IP_SOURCE_FILE" 2>/dev/null | tr -d '\r ')
   _src_pptp=$(sed -n '2p' "$IP_SOURCE_FILE" 2>/dev/null | tr -d '\r ')
   echo "$_src_vpn" | grep -qE '^/current_vpn_ip[A-Za-z0-9_]*\.txt$' && SOURCE_PATH="$_src_vpn"
-  echo "$_src_pptp" | grep -qE '^/current_pptp_ip[A-Za-z0-9_]*\.txt$' && PPTP_SOURCE_PATH="$_src_pptp"
+  # line 2 may name a vpn file: the "Remote VPN Server" field is OpenVPN's
+  # primary remote on these builds and must carry the same IP as the tunnel
+  echo "$_src_pptp" | grep -qE '^/current_(vpn|pptp)_ip[A-Za-z0-9_]*\.txt$' && PPTP_SOURCE_PATH="$_src_pptp"
 fi
 
 # -------- Reverse tunnel config --------
