@@ -88,6 +88,22 @@ PPTP_SOURCE_PATH="/current_pptp_ip.txt"
 PPTP_TUN_IFACE="ppp0"
 PPTP_EMERGENCY_PATH="/router/pptp_emergency.txt"
 
+# -------- Per-router IP source (ISP tag / IP group) --------
+# The bot used to point a router at its ISP file by sed-editing this very
+# script — and self-update replaces the script wholesale, silently undoing
+# it. The choice now lives in a small file self-update never touches:
+#   line 1: VPN source  (e.g. /current_vpn_ip_agts.txt, /current_vpn_ip_g_g1.txt)
+#   line 2: PPTP source (optional)
+# Only names of the expected shape are accepted; anything else is ignored
+# and the defaults above stay in force.
+IP_SOURCE_FILE="/etc/storage/rr_ip_source"
+if [ -s "$IP_SOURCE_FILE" ]; then
+  _src_vpn=$(sed -n '1p' "$IP_SOURCE_FILE" 2>/dev/null | tr -d '\r ')
+  _src_pptp=$(sed -n '2p' "$IP_SOURCE_FILE" 2>/dev/null | tr -d '\r ')
+  echo "$_src_vpn" | grep -qE '^/current_vpn_ip[A-Za-z0-9_]*\.txt$' && SOURCE_PATH="$_src_vpn"
+  echo "$_src_pptp" | grep -qE '^/current_pptp_ip[A-Za-z0-9_]*\.txt$' && PPTP_SOURCE_PATH="$_src_pptp"
+fi
+
 # -------- Reverse tunnel config --------
 TUNNEL_CFG="/etc/storage/tunnel_cfg"
 TUNNEL_IP_PATH="/router/tunnel_ip.txt"

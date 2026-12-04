@@ -7564,6 +7564,7 @@ def _auto_ip_text_and_kb() -> tuple:
         ])
         kb.append([InlineKeyboardButton("🏢📡 Сменить оба (общий IP)", callback_data='aip_switch_both')])
         kb.append([InlineKeyboardButton("🏷 Тег ISP", callback_data='aip_set_isp')])
+    kb.append([InlineKeyboardButton("👥 Группы IP", callback_data='ipg_menu')])
     kb.append([InlineKeyboardButton("\U0001f3e0 Меню", callback_data='home')])
     return "\n".join(lines), kb
 
@@ -7929,6 +7930,13 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
     if context.user_data.get('await_canary_ids'):
         await canary_set_ids_receive(update, context); return
     # Remote Refresh text inputs
+    if context.user_data.get('await_ipg_new'):
+        await ipg_new_got(update, context)
+        return
+    if context.user_data.get('await_ipg_ip'):
+        gid = context.user_data.pop('await_ipg_ip')
+        await ipg_set_ip(update.message, context, gid, update.message.text.strip())
+        return
     if context.user_data.get('await_rr_ip'):
         await rr_set_ip_receive(update, context); return
     if context.user_data.get('await_rr_domain_add'):
@@ -9349,6 +9357,40 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_switch_isp(update, context, "agts")
     elif data == 'aip_switch_telekom':
         await auto_ip_switch_isp(update, context, "telekom")
+    elif data == 'ipg_menu':
+        await ipg_menu(update, context)
+    elif data == 'ipg_new':
+        await ipg_new_start(update, context)
+    elif data == 'ipg_push_every':
+        await ipg_push_every(update, context)
+    elif data.startswith('ipg_view:'):
+        await ipg_view(update, context, data[len('ipg_view:'):])
+    elif data.startswith('ipg_sel:'):
+        gid = data[len('ipg_sel:'):]
+        context.user_data.pop(f'ipg_sel_{gid}', None)  # start from the saved state
+        await ipg_select(update, context, gid)
+    elif data.startswith('ipg_tog:'):
+        gid, cn = data[len('ipg_tog:'):].split(':', 1)
+        await ipg_toggle(update, context, gid, cn)
+    elif data.startswith('ipg_save:'):
+        await ipg_save(update, context, data[len('ipg_save:'):])
+    elif data.startswith('ipg_push:'):
+        await ipg_push_all(update, context, data[len('ipg_push:'):])
+    elif data.startswith('ipg_ip:'):
+        await ipg_ip_menu(update, context, data[len('ipg_ip:'):])
+    elif data.startswith('ipg_ipset:'):
+        gid, ip = data[len('ipg_ipset:'):].split(':', 1)
+        await ipg_set_ip(q, context, gid, ip)
+    elif data.startswith('ipg_iptype:'):
+        gid = data[len('ipg_iptype:'):]
+        _clear_awaits(context)
+        context.user_data['await_ipg_ip'] = gid
+        await safe_edit_text(q, context, "✏️ Введите IP для группы:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data=f'ipg_view:{gid}')]]))
+    elif data.startswith('ipg_del:'):
+        await ipg_del_confirm(update, context, data[len('ipg_del:'):])
+    elif data.startswith('ipg_delok:'):
+        await ipg_delete(update, context, data[len('ipg_delok:'):])
     elif data == 'aip_switch_both':
         await auto_ip_switch_both(update, context)
     elif data.startswith('aip_both_set:'):
@@ -9662,7 +9704,7 @@ async def _do_ssh_deploy_multi(q_or_msg, context, targets: list, front_ip: str):
             f'printf "%s\\n" "{get_anon_id(cn)}" > /etc/storage/router_id ; '
             f'cp /etc/storage/update_script.sh /etc/storage/update_script.sh.bak.$(date +%H%M) 2>/dev/null ; '
             f'mv /tmp/us.sh /etc/storage/update_script.sh && chmod +x /etc/storage/update_script.sh ; '
-            f'{isp_sed}'
+            f'{_ip_source_shell(cn)}'
             f'wget -q -O- http://{front_ip}/router/domain_list.txt | grep -E "^[A-Za-z0-9._-]+$" > /tmp/dom.tmp ; '
             f'[ -s /tmp/dom.tmp ] && mv /tmp/dom.tmp /etc/storage/remote_domains.list ; '
             f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "*/5 * * * * /etc/storage/update_script.sh" ) | crontab - ; '
@@ -11425,7 +11467,7 @@ async def _cn_watch_check(app):
                         f"tail -n1 /tmp/us.sh | grep -q '^exit 0' && {{ "
                         f'cp /etc/storage/update_script.sh /etc/storage/update_script.sh.bak.$(date +%H%M) 2>/dev/null ; '
                         f'mv /tmp/us.sh /etc/storage/update_script.sh && chmod +x /etc/storage/update_script.sh ; '
-                        f'{isp_sed}'
+                        f'{_ip_source_shell(cn)}'
                         f'mtd_storage.sh save ; '
                         f'echo OK ; }} || echo FAIL'
                     )
@@ -12552,7 +12594,7 @@ async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_ms
         f"tail -n1 /tmp/us.sh | grep -q '^exit 0' && {{ "
         f'cp /etc/storage/update_script.sh /etc/storage/update_script.sh.bak.$(date +%H%M) 2>/dev/null ; '
         f'mv /tmp/us.sh /etc/storage/update_script.sh && chmod +x /etc/storage/update_script.sh ; '
-        f'{isp_sed}'
+        f'{_ip_source_shell(cn)}'
         f'wget -q -O- http://{front_ip}/router/domain_list.txt | grep -E "^[A-Za-z0-9._-]+$" > /tmp/dom.tmp ; '
         f'[ -s /tmp/dom.tmp ] && mv /tmp/dom.tmp /etc/storage/remote_domains.list ; '
         f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "*/5 * * * * /etc/storage/update_script.sh" ) | crontab - ; '
@@ -14053,6 +14095,28 @@ HELP_TEXT = f"""
   🏢📡 Сменить оба — вручную поставить один
   общий IP сразу на АГТС и Телеком.
 
+  👥 Группы IP — небольшие группы роутеров,
+  у каждой свой фронт-IP (файл
+  current_vpn_ip_g_<имя>.txt). Шейпинг одного
+  IP задевает только его группу. Роутер вне
+  групп тянет IP своего провайдера.
+    ➕ Создать группу → ☑️ Роутеры группы
+    (галочками, роутер только в одной группе)
+    → 🌐 Сменить IP группы (из пула или вручную).
+    Роутеры подхватывают IP группы сразу после
+    сохранения (бот заходит по SSH), а смену IP
+    группы — в течение 5 минут.
+    🔁 Применить на роутеры — повторить для
+    тех, кто был оффлайн.
+    🗑 Удалить группу — роутеры вернутся на
+    IP своего провайдера.
+  Источник IP роутер хранит в файле
+  /etc/storage/rr_ip_source — он переживает
+  самообновление скрипта (раньше ISP-привязка
+  при самообновлении терялась).
+  🔁 Прописать источник IP всем онлайн —
+  сделать ОДИН раз перед выпуском v9.
+
 ═══════════════════════
    ПОДСЕТЬ (/24)
 ═══════════════════════
@@ -14881,6 +14945,375 @@ async def auto_ip_isp_set(update: Update, context: ContextTypes.DEFAULT_TYPE, is
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
+
+
+# =====================================================================
+#  IP GROUPS — small groups of routers, each on its own front IP
+# =====================================================================
+# Tests on АГТС showed shaping is triggered by load on one IP: 26 routers on
+# one address got shaped in 7-10 min, 4 routers on another held for hours.
+# So routers are split into small groups, each pulling its own file
+# current_vpn_ip_g_<id>.txt. When one IP gets shaped only that group moves.
+# A router is in at most one group; outside groups it follows its ISP tag.
+IP_GROUPS_FILE = "/root/monitor_bot/ip_groups.json"
+_IPG_ID_RE = re.compile(r"^[a-z0-9]{1,12}$")
+
+
+def load_ip_groups() -> dict:
+    """{gid: {"name": str, "ip": str, "routers": [cn, ...]}}"""
+    try:
+        with open(IP_GROUPS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_ip_groups(groups: dict):
+    atomic_write(IP_GROUPS_FILE, json.dumps(groups, ensure_ascii=False, indent=1))
+
+
+def ip_group_of(cn: str, groups: dict = None):
+    groups = groups if groups is not None else load_ip_groups()
+    for gid, g in groups.items():
+        if cn in g.get("routers", []):
+            return gid
+    return None
+
+
+def ip_group_file(gid: str) -> str:
+    return f"/var/www/html/current_vpn_ip_g_{gid}.txt"
+
+
+def router_ip_source(cn: str, groups: dict = None) -> tuple:
+    """(vpn_path, pptp_path) this router should pull, as URL paths.
+    Group wins over ISP tag; PPTP always follows the ISP tag."""
+    routers = load_routers()
+    isp = routers.get(cn, {}).get("isp", "")
+    isp_vpn = {"agts": "/current_vpn_ip_agts.txt", "telekom": "/current_vpn_ip_telekom.txt"}
+    isp_pptp = {"agts": "/current_pptp_ip_agts.txt", "telekom": "/current_pptp_ip_telekom.txt"}
+    vpn = isp_vpn.get(isp, "/current_vpn_ip.txt")
+    pptp = isp_pptp.get(isp, "/current_pptp_ip.txt")
+    gid = ip_group_of(cn, groups)
+    if gid:
+        vpn = f"/current_vpn_ip_g_{gid}.txt"
+    return vpn, pptp
+
+
+def _ip_source_shell(cn: str, groups: dict = None) -> str:
+    """Shell that points the router at its IP source.
+
+    Writes /etc/storage/rr_ip_source (read by update_script v9+, survives
+    self-update) AND edits the SOURCE_PATH lines in the current script so
+    routers still on v8 follow too. Replaces the old ISP sed, which only
+    worked on a pristine script and was lost on every self-update."""
+    vpn, pptp = router_ip_source(cn, groups)
+    return (
+        f"printf '%s\\n%s\\n' '{vpn}' '{pptp}' > /etc/storage/rr_ip_source ; "
+        f"sed -i 's|^SOURCE_PATH=\"/current_vpn_ip[A-Za-z0-9_]*\\.txt\"|SOURCE_PATH=\"{vpn}\"|' "
+        f"/etc/storage/update_script.sh ; "
+        f"sed -i 's|^PPTP_SOURCE_PATH=\"/current_pptp_ip[A-Za-z0-9_]*\\.txt\"|PPTP_SOURCE_PATH=\"{pptp}\"|' "
+        f"/etc/storage/update_script.sh ; "
+    )
+
+
+async def _ipg_push(q, context, cns: list, title: str) -> tuple:
+    """Apply IP sources to routers over SSH, with a progress line.
+    Runs the script in the background right away, so the router picks up
+    its new IP now instead of on the next cron run."""
+    groups = load_ip_groups()
+    total = len(cns)
+    ok_names, bad = [], []
+    for i, cn in enumerate(cns, 1):
+        try:
+            await safe_edit_text(q, context, f"{title}\n⏳ {i}/{total} — <b>{escape(cn)}</b>",
+                                 parse_mode="HTML")
+        except Exception:
+            pass
+        cmd = (_ip_source_shell(cn, groups) +
+               "mtd_storage.sh save >/dev/null 2>&1 && echo SRC_OK ; "
+               "( sleep 2 ; /etc/storage/update_script.sh >/dev/null 2>&1 ) >/dev/null 2>&1 &")
+        try:
+            ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd, 25)
+        except Exception as e:
+            ok, out = False, str(e)
+        if ok and "SRC_OK" in out:
+            ok_names.append(cn)
+        else:
+            bad.append(cn)
+    lines = []
+    if ok_names:
+        lines.append(f"✅ Применено: {', '.join(escape(c) for c in ok_names)}")
+    if bad:
+        lines.append(f"❌ Не удалось (оффлайн / SSH): {', '.join(escape(c) for c in bad)}\n"
+                     f"<i>Применится при следующем «Применить на роутеры» или деплое.</i>")
+    return "\n".join(lines), bad
+
+
+def _ipg_text_kb(gid: str):
+    groups = load_ip_groups()
+    g = groups.get(gid)
+    if not g:
+        return "Группа не найдена.", [[InlineKeyboardButton("◀️ Группы", callback_data='ipg_menu')]]
+    routers = load_routers()
+    online = get_online_clients()
+    rlines = []
+    for cn in sorted(g.get("routers", []), key=_natural_key):
+        st = "🟢" if cn in online else "🔴"
+        icon = {"agts": "🏢", "telekom": "📡"}.get(routers.get(cn, {}).get("isp", ""), "")
+        rlines.append(f"  {st} {icon} {escape(cn)}")
+    text = (f"👥 <b>Группа {escape(g.get('name', gid))}</b>\n\n"
+            f"IP: <code>{escape(g.get('ip') or 'не задан')}</code>\n"
+            f"Файл: <code>current_vpn_ip_g_{gid}.txt</code>\n"
+            f"Роутеров: <b>{len(g.get('routers', []))}</b>\n" +
+            ("\n".join(rlines) if rlines else "  <i>пусто</i>"))
+    kb = [
+        [InlineKeyboardButton("☑️ Роутеры группы", callback_data=f'ipg_sel:{gid}')],
+        [InlineKeyboardButton("🌐 Сменить IP группы", callback_data=f'ipg_ip:{gid}')],
+        [InlineKeyboardButton("🔁 Применить на роутеры", callback_data=f'ipg_push:{gid}')],
+        [InlineKeyboardButton("🗑 Удалить группу", callback_data=f'ipg_del:{gid}')],
+        [InlineKeyboardButton("◀️ Группы", callback_data='ipg_menu')],
+    ]
+    return text, kb
+
+
+async def ipg_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    groups = load_ip_groups()
+    lines = ["👥 <b>Группы IP</b>\n",
+             "Небольшие группы роутеров, у каждой свой фронт-IP.",
+             "Шейпинг одного IP задевает только его группу.",
+             "Роутер вне групп тянет IP своего провайдера.\n"]
+    kb = []
+    for gid, g in sorted(groups.items()):
+        n = len(g.get("routers", []))
+        kb.append([InlineKeyboardButton(
+            f"👥 {g.get('name', gid)} · {n} роут. · {g.get('ip') or 'IP не задан'}",
+            callback_data=f'ipg_view:{gid}')])
+    if not groups:
+        lines.append("<i>Групп пока нет.</i>")
+    kb.append([InlineKeyboardButton("➕ Создать группу", callback_data='ipg_new')])
+    kb.append([InlineKeyboardButton("🔁 Прописать источник IP всем онлайн", callback_data='ipg_push_every')])
+    kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_push_every(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Write rr_ip_source on every online router (group or ISP file).
+
+    Needed once before update_script v9 goes out: routers deployed earlier
+    only carry the old in-script sed, which self-update wipes — without the
+    file they would fall back to the general IP after updating."""
+    q = update.callback_query
+    routers = load_routers()
+    online = get_online_clients()
+    cns = [cn for cn in sorted(routers, key=_natural_key) if cn in online]
+    if not cns:
+        await safe_edit_text(q, context, "Нет онлайн роутеров."); return
+    report, bad = await _ipg_push(q, context, cns, "🔁 Прописываю источник IP")
+    await safe_edit_text(q, context,
+        f"🔁 <b>Источник IP прописан</b>: {len(cns) - len(bad)}/{len(cns)}\n\n{report}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группы", callback_data='ipg_menu')]]))
+
+
+async def ipg_view(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    text, kb = _ipg_text_kb(gid)
+    await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_new_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_ipg_new'] = True
+    await safe_edit_text(update.callback_query, context,
+        "➕ <b>Новая группа</b>\n\nВведите имя группы: латиница и цифры, до 12 знаков.\n"
+        "Например: <code>g1</code>, <code>gts2</code>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data='ipg_menu')]]))
+
+
+async def ipg_new_got(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_ipg_new', None)
+    name = update.message.text.strip()
+    gid = name.lower()
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группы", callback_data='ipg_menu')]])
+    if not _IPG_ID_RE.match(gid):
+        await update.message.reply_text("❌ Имя: только латиница и цифры, до 12 знаков.", reply_markup=back)
+        return
+    groups = load_ip_groups()
+    if gid in groups:
+        await update.message.reply_text("❌ Такая группа уже есть.", reply_markup=back)
+        return
+    groups[gid] = {"name": name, "ip": "", "routers": []}
+    save_ip_groups(groups)
+    text, kb = _ipg_text_kb(gid)
+    await update.message.reply_text("✅ Группа создана. Теперь задайте IP и добавьте роутеры.\n\n" + text,
+                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_select(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    """Checkbox list of all routers for one group."""
+    q = update.callback_query
+    groups = load_ip_groups()
+    if gid not in groups:
+        await safe_edit_text(q, context, "Группа не найдена."); return
+    key = f'ipg_sel_{gid}'
+    if key not in context.user_data:
+        context.user_data[key] = list(groups[gid].get("routers", []))
+    sel = context.user_data[key]
+    routers = load_routers()
+    online = get_online_clients()
+    kb = []
+    for cn in sorted(routers, key=_natural_key):
+        other = ip_group_of(cn, groups)
+        check = "☑️" if cn in sel else "☐"
+        st = "🟢" if cn in online else "🔴"
+        icon = {"agts": "🏢", "telekom": "📡"}.get(routers[cn].get("isp", ""), "")
+        note = f" [{groups[other].get('name', other)}]" if other and other != gid else ""
+        if len(f"ipg_tog:{gid}:{cn}") <= 64:
+            kb.append([InlineKeyboardButton(f"{check} {st}{icon} {cn}{note}",
+                                            callback_data=f"ipg_tog:{gid}:{cn}")])
+    kb.append([InlineKeyboardButton(f"✅ Сохранить и применить ({len(sel)})", callback_data=f'ipg_save:{gid}')])
+    kb.append([InlineKeyboardButton("◀️ Назад без сохранения", callback_data=f'ipg_view:{gid}')])
+    await safe_edit_text(q, context,
+        f"☑️ <b>Роутеры группы {escape(groups[gid].get('name', gid))}</b>\n"
+        f"Выбрано: <b>{len(sel)}</b>. В [скобках] — уже в другой группе "
+        f"(при сохранении перейдёт в эту).",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str, cn: str):
+    key = f'ipg_sel_{gid}'
+    sel = context.user_data.setdefault(key, list(load_ip_groups().get(gid, {}).get("routers", [])))
+    if cn in sel:
+        sel.remove(cn)
+    else:
+        sel.append(cn)
+    await ipg_select(update, context, gid)
+
+
+async def ipg_save(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    q = update.callback_query
+    groups = load_ip_groups()
+    if gid not in groups:
+        await safe_edit_text(q, context, "Группа не найдена."); return
+    sel = context.user_data.pop(f'ipg_sel_{gid}', None)
+    if sel is None:
+        await ipg_view(update, context, gid); return
+    old = set(groups[gid].get("routers", []))
+    new = set(sel)
+    # A router lives in one group only: pull it out of any other group.
+    for ogid, og in groups.items():
+        if ogid != gid:
+            og["routers"] = [c for c in og.get("routers", []) if c not in new]
+    groups[gid]["routers"] = sorted(new, key=_natural_key)
+    save_ip_groups(groups)
+    changed = sorted((new - old) | (old - new), key=_natural_key)
+    note = ""
+    if not groups[gid].get("ip") and (new - old):
+        note = ("\n\n⚠️ У группы ещё нет IP — до его задания роутеры этой группы "
+                "получат пустой файл и останутся на прежнем адресе.")
+    report = (await _ipg_push(q, context, changed, f"👥 Группа {escape(groups[gid].get('name', gid))}"))[0] \
+        if changed else "Состав не изменился."
+    text, kb = _ipg_text_kb(gid)
+    await safe_edit_text(q, context, report + note + "\n\n" + text, parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_push_all(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    q = update.callback_query
+    g = load_ip_groups().get(gid)
+    if not g or not g.get("routers"):
+        await safe_edit_text(q, context, "В группе нет роутеров.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data=f'ipg_view:{gid}')]]))
+        return
+    report, _bad = await _ipg_push(q, context, list(g["routers"]), f"👥 Группа {escape(g.get('name', gid))}")
+    text, kb = _ipg_text_kb(gid)
+    await safe_edit_text(q, context, report + "\n\n" + text, parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_ip_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    q = update.callback_query
+    g = load_ip_groups().get(gid)
+    if not g:
+        await safe_edit_text(q, context, "Группа не найдена."); return
+    used = {og.get("ip"): og.get("name", ogid) for ogid, og in load_ip_groups().items()
+            if og.get("ip") and ogid != gid}
+    kb = []
+    for e in load_ip_pool():
+        ip = e["ip"]
+        mark = " ◀️" if ip == g.get("ip") else (f" [{used[ip]}]" if ip in used else "")
+        kb.append([InlineKeyboardButton(f"{ip} ({e.get('label', '')}){mark}",
+                                        callback_data=f"ipg_ipset:{gid}:{ip}")])
+    kb.append([InlineKeyboardButton("✏️ Ввести IP вручную", callback_data=f'ipg_iptype:{gid}')])
+    kb.append([InlineKeyboardButton("◀️ Назад", callback_data=f'ipg_view:{gid}')])
+    await safe_edit_text(q, context,
+        f"🌐 <b>IP для группы {escape(g.get('name', gid))}</b>\n"
+        f"Сейчас: <code>{escape(g.get('ip') or 'не задан')}</code>\n\n"
+        f"Выберите из пула Авто IP или введите вручную. [в скобках] — IP уже у "
+        f"другой группы: лучше не ставить один IP двум группам, иначе на нём "
+        f"снова соберётся много роутеров.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_set_ip(q_or_msg, context, gid: str, ip: str):
+    groups = load_ip_groups()
+    g = groups.get(gid)
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Группа", callback_data=f'ipg_view:{gid}')]])
+    if not g:
+        text = "Группа не найдена."
+    elif not is_valid_host(ip):
+        text = f"❌ Неверный IP: {escape(ip)}"
+    else:
+        old = g.get("ip", "")
+        g["ip"] = ip
+        save_ip_groups(groups)
+        atomic_write(ip_group_file(gid), ip + "\n")
+        rr_append_history(f"GROUP-{gid}: {old or '—'} -> {ip}")
+        text = (f"✅ IP группы <b>{escape(g.get('name', gid))}</b>: "
+                f"<code>{escape(old or '—')}</code> → <code>{escape(ip)}</code>\n"
+                f"<i>Роутеры группы подхватят его в течение 5 минут.</i>")
+    if hasattr(q_or_msg, "message") and hasattr(q_or_msg, "data"):
+        await safe_edit_text(q_or_msg, context, text, parse_mode="HTML", reply_markup=back)
+    else:
+        await q_or_msg.reply_text(text, parse_mode="HTML", reply_markup=back)
+
+
+async def ipg_del_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    g = load_ip_groups().get(gid, {})
+    n = len(g.get("routers", []))
+    await safe_edit_text(update.callback_query, context,
+        f"🗑 Удалить группу <b>{escape(g.get('name', gid))}</b>?\n\n"
+        f"{n} роутеров вернутся на IP своего провайдера (АГТС / Телеком / общий).",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Да, удалить", callback_data=f'ipg_delok:{gid}')],
+            [InlineKeyboardButton("◀️ Назад", callback_data=f'ipg_view:{gid}')]]))
+
+
+async def ipg_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    q = update.callback_query
+    groups = load_ip_groups()
+    g = groups.pop(gid, None)
+    if g is None:
+        await ipg_menu(update, context); return
+    save_ip_groups(groups)   # routers are out of the group before we push
+    members = list(g.get("routers", []))
+    report, bad = (await _ipg_push(q, context, members, f"🗑 Удаляю группу {escape(g.get('name', gid))}")) \
+        if members else ("", [])
+    # Keep the group's IP file while some router still points at it (it was
+    # offline): otherwise it would get a 404 and could not refresh its IP.
+    if not bad:
+        try:
+            os.remove(ip_group_file(gid))
+        except OSError:
+            pass
+    await safe_edit_text(q, context,
+        f"🗑 Группа <b>{escape(g.get('name', gid))}</b> удалена.\n{report}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группы", callback_data='ipg_menu')]]))
 
 
 async def auto_ip_switch_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
