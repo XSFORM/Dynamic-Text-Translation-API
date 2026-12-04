@@ -128,7 +128,7 @@ RR_PPTP_IP_FILE_AGTS = "/var/www/html/current_pptp_ip_agts.txt"
 RR_PPTP_IP_FILE_TELEKOM = "/var/www/html/current_pptp_ip_telekom.txt"
 # "all" on a pool IP means it works on both ISPs without shaping, so both
 # АГТС and Телеком routers can use it (see _auto_ip_check_single).
-ISP_NAMES = {"agts": "АГТС", "telekom": "Телеком", "all": "АГТС+Телеком"}
+ISP_NAMES = {"agts": "АГТС", "telekom": "Телеком", "all": "АГТС+Телеком", "grp": "Для групп"}
 
 # OUI vendor lookup (first 3 bytes of MAC → manufacturer)
 _OUI_VENDORS = {
@@ -7493,7 +7493,7 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
         lines.append("Пул пуст.")
         return lines
     if isp_mode:
-        groups = {"agts": [], "telekom": [], "all": [], "_grp": []}
+        groups = {"agts": [], "telekom": [], "all": [], "grp": [], "_grp": []}
         g_ips = group_ips()
         for i, entry in enumerate(pool, 1):
             isp_tag = entry.get("isp", "all")
@@ -7519,6 +7519,9 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
         if groups.get("all"):
             lines.append("━━━ 🏢📡 <b>АГТС+Телеком</b> (общие) ━━━")
             lines.extend(groups["all"])
+        if groups.get("grp"):
+            lines.append("━━━ 👥 <b>Запас для групп</b> ━━━")
+            lines.extend(groups["grp"])
         if groups.get("_grp"):
             lines.append("━━━ 👥 <b>Закреплены за группами</b> ━━━")
             lines.extend(groups["_grp"])
@@ -14187,6 +14190,13 @@ HELP_TEXT = f"""
   при самообновлении терялась).
   🔁 Прописать источник IP всем онлайн —
   сделать ОДИН раз перед выпуском v9.
+  Автозамена IP групп: Авто IP следит за IP
+  каждой группы (блокировка / хостинг недоступен)
+  и при блокировке берёт свободный IP с тегом
+  «👥 Для групп», а если их нет — свободный
+  общий (АГТС+Телеком). Провайдеры IP «Для групп»
+  не берут. IP группы должен быть в пуле Авто IP
+  (нужны SSH-доступы для проверки).
 
 ═══════════════════════
    ПОДСЕТЬ (/24)
@@ -14546,6 +14556,66 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
     return None, switch_reason  # no replacement found but reason set
 
 
+def _group_spare_candidates(pool: list, exclude_gid: str) -> list:
+    """Free replacement IPs for a group: 'Для групп' first, then shared
+    (АГТС+Телеком) ones — in both cases only if no ISP and no other group is
+    on them right now."""
+    busy = {_get_current_isp_ip(i) for i in ISP_LIST} | {rr_read_file(RR_IP_FILE, "").strip()}
+    for gid, g in load_ip_groups().items():
+        if gid != exclude_gid and g.get("ip"):
+            busy.add(g["ip"])
+    spare = [e for e in pool if e.get("isp") == "grp" and e["ip"] not in busy]
+    shared = [e for e in pool if e.get("isp", "all") == "all" and e["ip"] not in busy]
+    return spare + shared
+
+
+async def _auto_ip_check_groups(app, pool: list):
+    """Watch each IP group's front the same way ISP fronts are watched and
+    move the group to a spare IP when it is blocked or its host is down."""
+    for gid, g in list(load_ip_groups().items()):
+        cur = g.get("ip")
+        if not cur or not g.get("routers"):
+            continue
+        cur_entry = next((e for e in pool if e["ip"] == cur), None)
+        if not cur_entry:
+            continue  # typed by hand, not in the pool: no SSH creds to check it
+        cand = [cur_entry] + [e for e in _group_spare_candidates(pool, gid) if e["ip"] != cur]
+        new_ip, reason = await _auto_ip_check_single(app, cand, cur, f"g:{gid}")
+        name = g.get("name", gid)
+        if new_ip and reason and new_ip != cur:
+            groups = load_ip_groups()
+            if gid not in groups:
+                continue
+            groups[gid]["ip"] = new_ip
+            save_ip_groups(groups)
+            atomic_write(ip_group_file(gid), new_ip + "\n")
+            auto_ip_fail_count[f"g:{gid}"] = 0
+            auto_ip_down_count[f"g:{gid}"] = 0
+            rr_append_history(f"AUTO-GROUP-{gid}: {cur} -> {new_ip} ({reason})")
+            label = next((e.get("label", "") for e in pool if e["ip"] == new_ip), "")
+            reason_text = "🚫 TM заблокировал" if reason == "blocked" else "⚠️ Хостинг недоступен"
+            try:
+                await app.bot.send_message(ADMIN_ID,
+                    f"🔄 <b>Авто-замена IP (группа {escape(name)})</b>\n\n"
+                    f"{reason_text}: <code>{cur}</code>\n"
+                    f"✅ Новый IP: <code>{new_ip}</code> ({escape(label)})\n"
+                    f"<i>{len(g['routers'])} роутеров подхватят в течение 5 минут.</i>",
+                    parse_mode="HTML")
+            except Exception:
+                pass
+        elif not new_ip and reason:
+            # reset, or the alarm would repeat every minute
+            auto_ip_fail_count[f"g:{gid}"] = 0
+            auto_ip_down_count[f"g:{gid}"] = 0
+            try:
+                await app.bot.send_message(ADMIN_ID,
+                    f"🚨 <b>Группа {escape(name)}: IP {cur} заблокирован, а замены нет!</b>\n"
+                    f"Добавьте IP в пул с тегом «👥 Для групп».",
+                    parse_mode="HTML")
+            except Exception:
+                pass
+
+
 async def auto_ip_monitor(app):
     """Background task: every 60s check front IPs.
     In ISP mode — checks each ISP independently.
@@ -14566,6 +14636,11 @@ async def auto_ip_monitor(app):
             if not pool:
                 print("[auto_ip] pool empty, skip")
                 continue
+
+            try:
+                await _auto_ip_check_groups(app, pool)
+            except Exception as e:
+                print(f"[auto_ip/groups] error: {e}")
 
             isp_mode = auto_ip_state.get("isp_mode", False)
 
@@ -14640,7 +14715,8 @@ async def auto_ip_monitor(app):
                     print("[auto_ip] current_ip empty, skip")
                     continue
                 g_ips = group_ips()
-                legacy_pool = [e for e in pool if e["ip"] not in g_ips or e["ip"] == current_ip]
+                legacy_pool = [e for e in pool if (e["ip"] not in g_ips and e.get("isp") != "grp")
+                               or e["ip"] == current_ip]
                 new_ip, switch_reason = await _auto_ip_check_single(app, legacy_pool, current_ip, "")
                 if new_ip and switch_reason:
                     old_ip = current_ip
@@ -15635,6 +15711,7 @@ async def auto_ip_tag_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         [InlineKeyboardButton("🏢 АГТС", callback_data=f"aip_tag_set:{idx}:agts"),
          InlineKeyboardButton("📡 Телеком", callback_data=f"aip_tag_set:{idx}:telekom")],
         [InlineKeyboardButton("🏢📡 АГТС+Телеком", callback_data=f"aip_tag_set:{idx}:all")],
+        [InlineKeyboardButton("👥 Для групп", callback_data=f"aip_tag_set:{idx}:grp")],
         [InlineKeyboardButton("◀️ Назад", callback_data='aip_set_isp')],
     ]
     await safe_edit_text(q, context,
@@ -15642,7 +15719,9 @@ async def auto_ip_tag_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         f"<i>🏢📡 АГТС+Телеком — для IP, который работает без шейпинга "
         f"у обоих провайдеров. При блокировке бот ставит такие IP первыми "
         f"и старается держать оба провайдера на одном IP: один блок — "
-        f"один сгоревший IP вместо двух.</i>",
+        f"один сгоревший IP вместо двух.\n"
+        f"👥 Для групп — запас только для групп IP: провайдеры его не берут, "
+        f"а при блокировке IP группы бот берёт замену отсюда.</i>",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
