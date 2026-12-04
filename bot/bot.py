@@ -8642,6 +8642,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('ssh_speed_run:'):
         cn = data[len('ssh_speed_run:'):]
         await _do_speedtest(update.callback_query, context, [cn])
+    elif data.startswith('ssh_speed_isp:'):
+        isp = data[len('ssh_speed_isp:'):]
+        routers = load_routers()
+        online = get_online_clients()
+        targets = [cn for cn in sorted(routers.keys(), key=_natural_key)
+                   if cn in online and routers[cn].get("isp") == isp]
+        if targets:
+            await _do_speedtest(update.callback_query, context, targets)
+        else:
+            await safe_edit_text(update.callback_query, context,
+                f"Нет онлайн роутеров с тегом {ISP_NAMES.get(isp, isp)}.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_menu')]]))
     elif data == 'ssh_speed_all':
         routers = load_routers()
         online = get_online_clients()
@@ -10616,9 +10629,13 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb.append(
             [InlineKeyboardButton(f"📦 1 MB (быстро){size_mark(1)}", callback_data='ssh_speed_size:1'),
              InlineKeyboardButton(f"📦 5 MB (точно){size_mark(5)}", callback_data='ssh_speed_size:5')])
+    isp_cnt = {isp: sum(1 for cn, r in routers.items()
+                        if cn in online and r.get("isp") == isp) for isp in ISP_LIST}
     kb += [
         [InlineKeyboardButton("🖥 Один роутер", callback_data='ssh_speed_one')],
         [InlineKeyboardButton("☑️ Несколько роутеров", callback_data='ssh_speed_multi')],
+        [InlineKeyboardButton(f"🏢 АГТС ({isp_cnt['agts']})", callback_data='ssh_speed_isp:agts'),
+         InlineKeyboardButton(f"📡 Телеком ({isp_cnt['telekom']})", callback_data='ssh_speed_isp:telekom')],
         [InlineKeyboardButton(f"🌐 Все онлайн ({online_count})", callback_data='ssh_speed_all')],
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
@@ -10717,6 +10734,7 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
     ])
     results = []
     speeds = []
+    isp_of = {cn: r.get("isp", "") for cn, r in load_routers().items()}
     done = 0
     for cn in targets:
         if context.user_data.get(cancel_key):
@@ -10740,11 +10758,12 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             ok, out = False, str(e)[:80]
         elapsed_s = int(time.time() - start_t)
         mbps, speed_txt = _parse_speed(out) if ok else (0.0, out or "ошибка")
+        isp_icon = {"agts": "🏢 ", "telekom": "📡 "}.get(isp_of.get(cn, ""), "")
         if ok and mbps > 0:
             speeds.append((cn, mbps))
-            results.append(f"{_speed2_emoji(mbps)} <b>{cn}</b>: {speed_txt} ({elapsed_s}с)")
+            results.append(f"{_speed2_emoji(mbps)} {isp_icon}<b>{cn}</b>: {speed_txt} ({elapsed_s}с)")
         else:
-            results.append(f"🐌 <b>{cn}</b>: {escape(str(speed_txt)[:60])} ({elapsed_s}с)")
+            results.append(f"🐌 {isp_icon}<b>{cn}</b>: {escape(str(speed_txt)[:60])} ({elapsed_s}с)")
         done += 1
         if context.user_data.get(cancel_key):
             for rest in targets[targets.index(cn) + 1:]:
@@ -10753,14 +10772,26 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             break
     context.user_data.pop(cancel_key, None)
     report = "\n".join(results)
+
+    def _median(vals):
+        vals = sorted(vals)
+        n = len(vals)
+        return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+
     summary = ""
     if len(speeds) >= 2:
-        vals = sorted(m for _, m in speeds)
-        mid = (vals[len(vals) // 2] if len(vals) % 2
-               else (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2)
         worst_cn, worst_mbps = min(speeds, key=lambda x: x[1])
-        summary = (f"\n\nСередина по парку: <b>{_speed2_human(mid)}</b>"
-                   f"\nМедленнее всех: <b>{escape(worst_cn)}</b> — {_speed2_human(worst_mbps)}")
+        summary = (f"\n\nСередина по парку: <b>{_speed2_human(_median([m for _, m in speeds]))}</b>")
+        # Per-ISP medians — only when the run actually mixes both providers
+        by_isp = {}
+        for cn, m in speeds:
+            by_isp.setdefault(isp_of.get(cn, ""), []).append(m)
+        if len([k for k in by_isp if k in ISP_LIST]) >= 2:
+            for isp, icon in (("agts", "🏢"), ("telekom", "📡")):
+                if by_isp.get(isp):
+                    summary += (f"\n  {icon} {ISP_NAMES[isp]}: <b>{_speed2_human(_median(by_isp[isp]))}</b>"
+                                f" ({len(by_isp[isp])} роут.)")
+        summary += f"\nМедленнее всех: <b>{escape(worst_cn)}</b> — {_speed2_human(worst_mbps)}"
     text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
             f"Закачка {SPEED_SECONDS}с через тоннель ({backend_vpn_ip})\n\n{report}{summary}")
     if len(text) > 4000:
@@ -13688,7 +13719,10 @@ HELP_TEXT = f"""
       🔔 Уведомления — раз в 30 мин пишет об
         отставших с кнопкой «Обновить» (только если
         роутер отстаёт на 2 проверках подряд)
-  • 📶 Спидтест — один / несколько / все:
+  • 📶 Спидтест — один / несколько / 🏢 АГТС /
+    📡 Телеком / все (по ISP тегу роутера).
+    В общем прогоне — середина отдельно по
+    каждому провайдеру.
     «По времени» (по умолчанию) — роутер 8 сек
     качает в 4 потока, честно и на слабом, и на
     быстром канале. «По файлу» — старый способ
