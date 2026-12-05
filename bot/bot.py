@@ -22,6 +22,7 @@ import requests
 import shlex
 import shutil
 import socket
+import threading
 import logging
 import paramiko
 
@@ -10586,6 +10587,53 @@ SPEED_BIG_FILE = "/var/www/html/speedtest_big.bin"
 SPEED_BIG_MB = 24          # 10 Мбит × 8 с ≈ 10 МБ, so this never runs out
 SPEED_STREAMS = 6          # parallel connections; one alone reads far too low
 SPEED_WARMUP = 3           # seconds of ramp-up thrown away before measuring
+# UDP push (iperf-style): the backend sends a paced UDP stream to the router
+# over the tunnel and the router just counts what arrived on tun0. The
+# router's own TCP flows can't fill a ~400 ms path (old kernel, cubic): with
+# a phone downloading, the tunnel did 5.4 Мбит/с, alone the router pulled
+# 1.1. UDP has no ramp-up and no back-off, so "arrived" = what the line
+# carries towards the customer. Rate is set a bit above the top tariff.
+SPEED_UDP_MBPS = 14
+SPEED_UDP_PORT = 9         # discard; the router drops it, tun0 still counts it
+SPEED_UDP_PAYLOAD = 1200   # stays under the tunnel MTU, no fragmentation
+
+
+def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25):
+    """Send a paced UDP stream to `ip` until `stop` is set (or max_s)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    payload = os.urandom(SPEED_UDP_PAYLOAD)
+    pps = mbps * 1_000_000 / 8 / SPEED_UDP_PAYLOAD
+    batch = 10
+    interval = batch / pps
+    t_end = time.monotonic() + max_s
+    nxt = time.monotonic()
+    try:
+        while not stop.is_set() and time.monotonic() < t_end:
+            for _ in range(batch):
+                try:
+                    sock.sendto(payload, (ip, SPEED_UDP_PORT))
+                except OSError:
+                    pass
+            nxt += interval
+            delay = nxt - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+    finally:
+        sock.close()
+
+
+def _speed_udp_cmd(seconds: int) -> str:
+    """Router side of the UDP test: CPU sample, wait for the stream to
+    settle, then read the tunnel RX counter over `seconds`."""
+    cpu = ("A=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
+           "sleep 1; "
+           "B=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
+           "echo \"CPU:$A,$B\"; ")
+    return (cpu +
+            'IF=tun0; [ -d /sys/class/net/tun0 ] || IF=ppp0; '
+            'rx() { sed -n "s/^ *$IF: *//p" /proc/net/dev | awk \'{print $1}\'; }; '
+            f'sleep {SPEED_WARMUP}; R1=$(rx); sleep {seconds}; R2=$(rx); '
+            f'echo "rx:{seconds}:${{R1:-x}}:${{R2:-x}}"')
 
 
 def _ensure_speedtest_big():
@@ -10745,8 +10793,8 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
     if method == 'timed':
-        descr = (f"Метод: <b>по времени</b> — прогрев {SPEED_WARMUP}с + замер {SPEED_SECONDS}с, "
-                 f"{SPEED_STREAMS} потоков\n"
+        descr = (f"Метод: <b>по времени</b> — сервер льёт UDP-поток {SPEED_UDP_MBPS} Мбит/с, "
+                 f"роутер считает дошедшее за {SPEED_SECONDS}с (как iperf)\n"
                  f"🎯 Одинаково честно на слабом и быстром канале")
     else:
         descr = (f"Метод: <b>по файлу</b> {size_mb} MB через тоннель\n"
@@ -10839,7 +10887,10 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
         [InlineKeyboardButton("⏹ Отмена", callback_data=f"ssh_speed_cancel:{cancel_key}")]
     ])
     rows = []   # (cn, mbps or None, short status for failures, cpu busy % or None)
-    isp_of = {cn: r.get("isp", "") for cn, r in load_routers().items()}
+    routers_now = load_routers()
+    isp_of = {cn: r.get("isp", "") for cn, r in routers_now.items()}
+    udp_cmd = _speed_udp_cmd(SPEED_SECONDS)
+    used_udp = set()
     done = 0
     for cn in targets:
         if context.user_data.get(cancel_key):
@@ -10852,14 +10903,31 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
                 parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
+        # OpenVPN routers: UDP push from the backend (accurate). PPTP or no
+        # tunnel IP: fall back to the router pulling over TCP.
+        r_ = routers_now.get(cn, {})
+        vpn_ip = get_router_ip(cn) if r_.get("vpn_type") != "pptp" else ""
+        stop = threading.Event()
+        blaster = None
+        if vpn_ip:
+            blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SPEED_UDP_MBPS, stop))
+            used_udp.add(cn)
         try:
             ok, out = await asyncio.wait_for(
-                asyncio.to_thread(router_ssh_exec, cn, cmd, SPEED_SECONDS + SPEED_WARMUP + 20),
+                asyncio.to_thread(router_ssh_exec, cn, udp_cmd if vpn_ip else cmd,
+                                  SPEED_SECONDS + SPEED_WARMUP + 20),
                 timeout=SPEED_SECONDS + SPEED_WARMUP + 30)
         except asyncio.TimeoutError:
             ok, out = False, "таймаут"
         except Exception as e:
             ok, out = False, str(e)[:80]
+        finally:
+            stop.set()
+            if blaster:
+                try:
+                    await blaster
+                except Exception:
+                    pass
         if ok:
             mbps, _txt = _parse_speed(out)
             rows.append((cn, mbps, "", _parse_cpu_busy(out)))
@@ -10877,8 +10945,10 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             break
     context.user_data.pop(cancel_key, None)
     text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
-            f"Скорость туннеля: прогрев {SPEED_WARMUP}с + замер {SPEED_SECONDS}с, "
-            f"{SPEED_STREAMS} потоков ({backend_vpn_ip})\n"
+            + (f"UDP-поток {SPEED_UDP_MBPS} Мбит/с с сервера, замер {SPEED_SECONDS}с — "
+               f"сколько дошло до роутера\n" if used_udp else "")
+            + (f"PPTP / без туннеля: роутер качает сам, {SPEED_STREAMS} потоков\n"
+               if len(used_udp) < len(rows) - sum(1 for r in rows if r[1] is None) else "")
             + _speed_tables(rows, isp_of))
     if len(text) > 4000:
         text = text[:3990] + "\n..."
@@ -13883,13 +13953,15 @@ HELP_TEXT = f"""
     Колонка CPU — загрузка процессора роутера
     перед замером. 🔥 = ≥70%: скорость туннеля
     может упираться в сам роутер, а не в линию.
-    «По времени» (по умолчанию) — как браузерные
-    тесты: 6 потоков, первые 3 сек (разгон)
-    отбрасываются, потом 8 сек замера по счётчику
-    туннеля tun0. Считается ВЕСЬ трафик туннеля,
-    включая клиентов — это реальная скорость
-    туннеля, а не остаток. Дальний фронт (большой
-    пинг) больше не занижает результат. «По файлу» — старый способ
+    «По времени» (по умолчанию) — как iperf UDP:
+    сервер 11 сек льёт на роутер по туннелю поток
+    14 Мбит/с, роутер по счётчику tun0 считает,
+    сколько дошло за 8 сек. Нет разгона TCP,
+    поэтому дальний фронт с большим пингом не
+    занижает результат. Учитывается и трафик
+    клиентов — итог = сколько реально проходит.
+    PPTP-роутеры меряются старым способом.
+    Один замер ≈ 20 МБ трафика через фронт. «По файлу» — старый способ
     (1 / 5 МБ) для сравнения. Итог: середина по
     парку и самый медленный роутер.
   • Лечение — удалить скрипт с роутера насовсем
