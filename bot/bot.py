@@ -9416,6 +9416,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if cur in SHAPING_INTERVALS else 30
         st["interval"] = nxt; _shp_save(st)
         await shp_menu(update, context)
+    elif data == 'shp_pick':
+        await shp_pick(update, context)
+    elif data.startswith('shp_tgl:'):
+        key = data[len('shp_tgl:'):]
+        st = _shp_load()
+        off = set(st.get("off", []))
+        off.symmetric_difference_update({key})
+        st["off"] = sorted(off)
+        st["strikes"].pop(key, None)
+        st["alerted"].pop(key, None)
+        _shp_save(st)
+        await shp_pick(update, context)
     elif data == 'shp_log':
         await shp_log_view(update, context)
     elif data.startswith('shp_swap:'):
@@ -15748,6 +15760,7 @@ def _shp_load() -> dict:
     st.setdefault("last", {})        # key -> {"ts", "ip", "probes": [[cn, mbps, cpu]]}
     st.setdefault("cpu", {})         # cn -> last seen CPU %, to pick idle probes
     st.setdefault("since", {})       # ip -> first time seen in use (for ISP IPs)
+    st.setdefault("off", [])         # keys the admin chose not to watch
     return st
 
 
@@ -15868,7 +15881,10 @@ async def _shp_pass(app, st: dict):
     now = time.time()
     thr = st.get("threshold", 1.5)
     ipg = load_ip_groups()
+    off = set(st.get("off", []))
     for key, title, ip, members in _shp_targets():
+        if key in off:
+            continue   # unticked by the admin (e.g. АГТС — the answer is known)
         cands = [cn for cn in members if cn in online]
         if not cands:
             continue
@@ -15952,7 +15968,11 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
              f"автозамена IP групп: <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
              "<b>Последние замеры:</b>"]
     now = time.time()
+    off = set(st.get("off", []))
     for key, title, ip, members in _shp_targets():
+        if key in off:
+            lines.append(f"  ☐ {escape(title)} · <code>{ip}</code> — не наблюдаем")
+            continue
         last = st["last"].get(key)
         if not last:
             lines.append(f"  {escape(title)} · <code>{ip}</code> — ещё не мерили")
@@ -15967,11 +15987,31 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton(f"🔄 Автозамена IP групп: {'вкл' if st['auto_replace'] else 'выкл'}",
                               callback_data="shp_auto")],
         [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int")],
+        [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
     ]
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def shp_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tick which groups / ISPs to watch. Fewer targets = less probe traffic."""
+    q = update.callback_query
+    st = _shp_load()
+    off = set(st.get("off", []))
+    kb = []
+    for key, title, ip, members in _shp_targets():
+        mark = "☐" if key in off else "☑️"
+        kb.append([InlineKeyboardButton(f"{mark} {title} · {ip} · {len(members)} роут.",
+                                        callback_data=f"shp_tgl:{key}")])
+    kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
+    n_on = sum(1 for t in _shp_targets() if t[0] not in off)
+    await safe_edit_text(q, context,
+        f"☑️ <b>Что наблюдать</b>\n\nОтмечено: <b>{n_on}</b>. Каждая отмеченная строка — "
+        f"один лёгкий замер (~6 МБ) раз в {st['interval']} мин.\n"
+        f"<i>Новые группы наблюдаются сразу, пока их не снять.</i>",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def shp_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
