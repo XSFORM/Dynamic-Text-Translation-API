@@ -9401,6 +9401,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ipg_menu(update, context)
     elif data == 'ipg_new':
         await ipg_new_start(update, context)
+    elif data == 'shp_menu':
+        await shp_menu(update, context)
+    elif data == 'shp_toggle':
+        st = _shp_load(); st["enabled"] = not st["enabled"]; _shp_save(st)
+        await shp_menu(update, context)
+    elif data == 'shp_auto':
+        st = _shp_load(); st["auto_replace"] = not st["auto_replace"]; _shp_save(st)
+        await shp_menu(update, context)
+    elif data == 'shp_int':
+        st = _shp_load()
+        cur = st.get("interval", 30)
+        nxt = SHAPING_INTERVALS[(SHAPING_INTERVALS.index(cur) + 1) % len(SHAPING_INTERVALS)] \
+            if cur in SHAPING_INTERVALS else 30
+        st["interval"] = nxt; _shp_save(st)
+        await shp_menu(update, context)
+    elif data == 'shp_log':
+        await shp_log_view(update, context)
+    elif data.startswith('shp_swap:'):
+        gid = data[len('shp_swap:'):]
+        await safe_edit_text(q, context, "🔄 Ищу свободный рабочий IP для группы…")
+        new_ip = await _shp_swap_group(gid, "(шейпинг, вручную)")
+        st = _shp_load(); st["alerted"].pop(f"g:{gid}", None); st["strikes"][f"g:{gid}"] = 0; _shp_save(st)
+        g = load_ip_groups().get(gid, {})
+        await safe_edit_text(q, context,
+            (f"✅ Группа <b>{escape(g.get('name', gid))}</b> переведена на <code>{new_ip}</code>.\n"
+             f"Роутеры подхватят в течение 5 минут." if new_ip else
+             "❌ Свободного рабочего IP нет. Добавьте IP в пул с тегом «👥 Для групп»."),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группа", callback_data=f'ipg_view:{gid}')]]))
     elif data == 'ipg_push_every':
         await ipg_push_every(update, context)
     elif data.startswith('ipg_view:'):
@@ -10632,7 +10661,7 @@ def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25,
         sock.close()
 
 
-def _speed_udp_cmd(seconds: int) -> str:
+def _speed_udp_cmd(seconds: int, warmup: int = None) -> str:
     """Router side of the UDP test: CPU sample, wait for the stream to
     settle, then read the tunnel RX counter over `seconds`."""
     cpu = ("A=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
@@ -10642,7 +10671,7 @@ def _speed_udp_cmd(seconds: int) -> str:
     return (cpu +
             'IF=tun0; [ -d /sys/class/net/tun0 ] || IF=ppp0; '
             'rx() { sed -n "s/^ *$IF: *//p" /proc/net/dev | awk \'{print $1}\'; }; '
-            f'sleep {SPEED_WARMUP}; R1=$(rx); sleep {seconds}; R2=$(rx); '
+            f'sleep {SPEED_WARMUP if warmup is None else warmup}; R1=$(rx); sleep {seconds}; R2=$(rx); '
             f'echo "rx:{seconds}:${{R1:-x}}:${{R2:-x}}"')
 
 
@@ -14280,6 +14309,23 @@ HELP_TEXT = f"""
   не берут. IP группы должен быть в пуле Авто IP
   (нужны SSH-доступы для проверки).
 
+  🐌 Шейпинг (Группы IP → «Шейпинг»): раз в
+  20/30/60 мин лёгкий UDP-замер (~6 МБ) самого
+  свободного роутера каждой группы и каждого
+  провайдера. Ниже 1.5 Мбит/с при свободном CPU
+  два раза подряд = шейпинг → уведомление с
+  кнопкой «Сменить IP группы на запасной».
+  Автозамена IP групп — отдельный переключатель
+  (по умолчанию выкл). Каждое срабатывание
+  пишется в журнал: сколько IP прожил, сколько
+  трафика прошло, сколько роутеров.
+
+  GOST серверы и пул Авто IP синхронизируются:
+  IP из пула сами появляются в GOST, «Заменить
+  IP» в Авто IP переименовывает запись в GOST,
+  а замена IP в любом месте переводит и группу,
+  если она сидела на старом адресе.
+
 ═══════════════════════
    ПОДСЕТЬ (/24)
 ═══════════════════════
@@ -14541,6 +14587,18 @@ def _replace_isp_current(old_ip: str, new_ip: str):
         if _get_current_isp_ip(isp) == old_ip:
             _apply_isp_ip(isp, new_ip)
             rr_append_history(f"ISP-{isp.upper()}: {old_ip} -> {new_ip} (замена IP в пуле)")
+    # IP groups follow too, or their routers would keep the dead address
+    groups = load_ip_groups()
+    changed = False
+    for gid, g in groups.items():
+        if g.get("ip") == old_ip:
+            g["ip"] = new_ip
+            g["ip_since"] = time.time()
+            atomic_write(ip_group_file(gid), new_ip + "\n")
+            rr_append_history(f"GROUP-{gid}: {old_ip} -> {new_ip} (замена IP в пуле)")
+            changed = True
+    if changed:
+        save_ip_groups(groups)
 
 
 def _prefer_shared(ordered: list, isp: str) -> list:
@@ -14669,6 +14727,7 @@ async def _auto_ip_check_groups(app, pool: list):
             if gid not in groups:
                 continue
             groups[gid]["ip"] = new_ip
+            groups[gid]["ip_since"] = time.time()
             save_ip_groups(groups)
             atomic_write(ip_group_file(gid), new_ip + "\n")
             auto_ip_fail_count[f"g:{gid}"] = 0
@@ -15103,6 +15162,11 @@ async def auto_ip_replace_receive(update: Update, context: ContextTypes.DEFAULT_
         if auto_ip_state.get("pptp"):
             rr_write_file(RR_PPTP_IP_FILE, new_ip)
     _replace_isp_current(old_ip, new_ip)
+    # Keep GOST in step: same server, new floating IP — move its record
+    servers = load_gost_servers()
+    if old_ip in servers and new_ip not in servers:
+        servers[new_ip] = servers.pop(old_ip)
+        save_gost_servers(servers)
     label = entry.get("label", "")
     name = f" ({label})" if label else ""
     await update.message.reply_text(
@@ -15423,6 +15487,7 @@ async def ipg_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not groups:
         lines.append("<i>Групп пока нет.</i>")
     kb.append([InlineKeyboardButton("➕ Создать группу", callback_data='ipg_new')])
+    kb.append([InlineKeyboardButton("🐌 Шейпинг: наблюдение и журнал", callback_data='shp_menu')])
     kb.append([InlineKeyboardButton("🔁 Прописать источник IP всем онлайн", callback_data='ipg_push_every')])
     kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
@@ -15600,6 +15665,8 @@ async def ipg_set_ip(q_or_msg, context, gid: str, ip: str):
     else:
         old = g.get("ip", "")
         g["ip"] = ip
+        if ip != old:
+            g["ip_since"] = time.time()
         save_ip_groups(groups)
         atomic_write(ip_group_file(gid), ip + "\n")
         rr_append_history(f"GROUP-{gid}: {old or '—'} -> {ip}")
@@ -15645,6 +15712,285 @@ async def ipg_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: st
         f"🗑 Группа <b>{escape(g.get('name', gid))}</b> удалена.\n{report}",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группы", callback_data='ipg_menu')]]))
+
+
+# =====================================================================
+#  SHAPING WATCH — catch a shaped front IP by speed, not by blocking
+# =====================================================================
+# Auto IP only notices a front that is blocked (ping fails). A shaped IP
+# still answers — it is just slow, and nobody noticed g3 sitting at
+# 0.7 Мбит/с for hours. Now that the UDP speed test reads true numbers,
+# a light probe per group (and per ISP IP) every N minutes catches it:
+# slow while the router's CPU is free, on two probes in a row = shaped.
+# By default it only notifies; auto-replacement is a switch. Every hit is
+# logged with the IP's age and traffic so far — that is how we find out
+# what actually triggers the shaping.
+SHAPING_FILE = "/root/monitor_bot/shaping.json"
+SHAPING_LOG_FILE = "/root/monitor_bot/shaping_log.json"
+SHAPING_PROBE_MBPS = 8      # enough to tell 0.7 from 5+, ~6 MB per probe
+SHAPING_PROBE_S = 4
+SHAPING_PROBE_WARMUP = 2
+SHAPING_INTERVALS = (20, 30, 60)
+
+
+def _shp_load() -> dict:
+    try:
+        with open(SHAPING_FILE) as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("enabled", True)
+    st.setdefault("auto_replace", False)
+    st.setdefault("interval", 30)
+    st.setdefault("threshold", 1.5)
+    st.setdefault("strikes", {})     # key -> consecutive slow passes
+    st.setdefault("alerted", {})     # key -> ip already reported
+    st.setdefault("last", {})        # key -> {"ts", "ip", "probes": [[cn, mbps, cpu]]}
+    st.setdefault("cpu", {})         # cn -> last seen CPU %, to pick idle probes
+    st.setdefault("since", {})       # ip -> first time seen in use (for ISP IPs)
+    return st
+
+
+def _shp_save(st: dict):
+    atomic_write(SHAPING_FILE, json.dumps(st, ensure_ascii=False))
+
+
+def _shp_log_add(entry: dict):
+    try:
+        with open(SHAPING_LOG_FILE) as f:
+            log = json.load(f)
+    except Exception:
+        log = []
+    log.append(entry)
+    atomic_write(SHAPING_LOG_FILE, json.dumps(log[-200:], ensure_ascii=False))
+
+
+def _shp_targets() -> list:
+    """[(key, title, ip, [routers])] — every group, then each ISP's own IP
+    with the routers that really pull it (not in a group)."""
+    routers = load_routers()
+    ipg = load_ip_groups()
+    out = []
+    for gid, g in sorted(ipg.items()):
+        if g.get("ip") and g.get("routers"):
+            out.append((f"g:{gid}", f"👥 {g.get('name', gid)}", g["ip"], list(g["routers"])))
+    for isp in ISP_LIST:
+        ip = _get_current_isp_ip(isp)
+        members = [cn for cn, r in routers.items() if r.get("isp") == isp and not ip_group_of(cn, ipg)]
+        if ip and members:
+            icon = {"agts": "🏢", "telekom": "📡"}[isp]
+            out.append((f"isp:{isp}", f"{icon} {ISP_NAMES[isp]}", ip, members))
+    return out
+
+
+def _fmt_age(seconds: float) -> str:
+    h = int(seconds // 3600)
+    m = int(seconds % 3600 // 60)
+    return f"{h}ч {m}м" if h else f"{m}м"
+
+
+def _ip_traffic_gb(routers_list: list) -> float:
+    total = 0
+    for cn in routers_list:
+        v = traffic_usage.get(cn) if isinstance(traffic_usage, dict) else None
+        if v:
+            total += v.get("rx", 0) + v.get("tx", 0)
+    return total / 1024 ** 3
+
+
+async def _shp_probe(cn: str):
+    """Light UDP probe of one router -> (mbps or None, cpu or None)."""
+    vpn_ip = get_router_ip(cn)
+    if not vpn_ip:
+        return None, None
+    stop = threading.Event()
+    blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SHAPING_PROBE_MBPS, stop))
+    try:
+        ok, out = await asyncio.wait_for(
+            asyncio.to_thread(router_ssh_exec, cn,
+                              _speed_udp_cmd(SHAPING_PROBE_S, SHAPING_PROBE_WARMUP), 30),
+            timeout=40)
+    except Exception:
+        ok, out = False, ""
+    finally:
+        stop.set()
+        try:
+            await blaster
+        except Exception:
+            pass
+    if not ok:
+        return None, None
+    cpu = _parse_cpu_busy(out)
+    mbps, txt = _parse_speed(out)
+    if "rx:" not in out or txt == "нет туннеля":
+        return None, cpu
+    return mbps, cpu
+
+
+async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
+    """Move a group to a spare IP that answers. Returns the new IP or ''."""
+    pool = load_ip_pool()
+    groups = load_ip_groups()
+    g = groups.get(gid)
+    if not g:
+        return ""
+    for e in _group_spare_candidates(pool, gid):
+        if e["ip"] == g.get("ip"):
+            continue
+        ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
+                                     e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok:
+            old = g.get("ip", "")
+            g["ip"] = e["ip"]
+            g["ip_since"] = time.time()
+            save_ip_groups(groups)
+            atomic_write(ip_group_file(gid), e["ip"] + "\n")
+            rr_append_history(f"SHAPING-GROUP-{gid}: {old} -> {e['ip']} {reason_note}".strip())
+            return e["ip"]
+    return ""
+
+
+async def shaping_watch(app):
+    await asyncio.sleep(240)
+    while True:
+        st = _shp_load()
+        interval = st.get("interval", 30)
+        if st.get("enabled"):
+            try:
+                await _shp_pass(app, st)
+            except Exception as e:
+                logger.warning("shaping_watch: %s", e)
+        await asyncio.sleep(max(5, interval) * 60)
+
+
+async def _shp_pass(app, st: dict):
+    online = get_online_clients()
+    now = time.time()
+    thr = st.get("threshold", 1.5)
+    ipg = load_ip_groups()
+    for key, title, ip, members in _shp_targets():
+        cands = [cn for cn in members if cn in online]
+        if not cands:
+            continue
+        st["since"].setdefault(ip, now)
+        # idle routers first: their reading is the line, not their own load
+        cands.sort(key=lambda c: st["cpu"].get(c, 50))
+        probes = []
+        verdict = None   # True = slow, False = fine
+        for cn in cands[:3]:
+            mbps, cpu = await _shp_probe(cn)
+            if cpu is not None:
+                st["cpu"][cn] = cpu
+            if mbps is None:
+                continue
+            probes.append([cn, round(mbps, 1), cpu])
+            if mbps >= thr:
+                verdict = False
+                break
+            if cpu is not None and cpu < SPEED_BUSY_CPU:
+                verdict = True      # slow on a free router: believe it
+                break
+            # slow but busy router — try another one before deciding
+        st["last"][key] = {"ts": now, "ip": ip, "probes": probes, "slow": verdict}
+        if verdict is None:
+            continue
+        if not verdict:
+            st["strikes"][key] = 0
+            if st["alerted"].get(key) == ip:
+                st["alerted"].pop(key, None)   # recovered
+            continue
+        st["strikes"][key] = st["strikes"].get(key, 0) + 1
+        if st["strikes"][key] < 2 or st["alerted"].get(key) == ip:
+            continue
+        # Two slow passes in a row on this IP — report (and maybe act)
+        gid = key[2:] if key.startswith("g:") else ""
+        since = (ipg.get(gid, {}).get("ip_since") if gid else None) or st["since"].get(ip, now)
+        age = now - since
+        traffic = _ip_traffic_gb(members)
+        pr = ", ".join(f"{c} {m} Мбит/с" + (f" (CPU {u}%)" if u is not None else "") for c, m, u in probes)
+        action = "уведомление"
+        new_ip = ""
+        if gid and st.get("auto_replace"):
+            new_ip = await _shp_swap_group(gid, "(шейпинг)")
+            action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
+        _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
+                      "traffic_gb": round(traffic, 2), "routers": len(members),
+                      "probes": probes, "action": action})
+        st["alerted"][key] = ip
+        st["strikes"][key] = 0
+        text = (f"🐌 <b>Шейпинг: {escape(title)}</b> · <code>{ip}</code>\n"
+                f"{escape(pr)}\n"
+                f"Два замера подряд ниже {thr} Мбит/с при свободном процессоре.\n"
+                f"IP в работе: {_fmt_age(age)} · трафик за сегодня: {traffic:.1f} ГБ · "
+                f"роутеров: {len(members)}")
+        kb = []
+        if new_ip:
+            text += f"\n\n🔄 Группа переведена на <code>{new_ip}</code>, роутеры подхватят за 5 минут."
+        elif gid:
+            if st.get("auto_replace"):
+                text += "\n\n⚠️ Свободного рабочего IP для замены нет — добавьте IP «Для групп»."
+            kb.append([InlineKeyboardButton("🔄 Сменить IP группы на запасной", callback_data=f"shp_swap:{gid}")])
+        else:
+            kb.append([InlineKeyboardButton("🔄 Авто IP", callback_data="aip_menu")])
+        kb.append([InlineKeyboardButton("🐌 Шейпинг", callback_data="shp_menu")])
+        try:
+            await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML",
+                                       reply_markup=InlineKeyboardMarkup(kb))
+        except Exception:
+            pass
+    _shp_save(st)
+
+
+async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    st = _shp_load()
+    lines = ["🐌 <b>Наблюдение за шейпингом</b>\n",
+             f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~6 МБ) самого свободного "
+             f"роутера каждой группы и каждого провайдера. Ниже {st['threshold']} Мбит/с "
+             f"при свободном CPU два раза подряд = шейпинг.\n",
+             f"Наблюдение: <b>{'вкл' if st['enabled'] else 'выкл'}</b> · "
+             f"автозамена IP групп: <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
+             "<b>Последние замеры:</b>"]
+    now = time.time()
+    for key, title, ip, members in _shp_targets():
+        last = st["last"].get(key)
+        if not last:
+            lines.append(f"  {escape(title)} · <code>{ip}</code> — ещё не мерили")
+            continue
+        mark = {True: "🐌", False: "✅", None: "❔"}[last.get("slow")]
+        pr = ", ".join(f"{c} {m}" for c, m, _ in last.get("probes", [])) or "нет ответа"
+        lines.append(f"  {mark} {escape(title)} · <code>{last.get('ip')}</code> — {escape(pr)} "
+                     f"({_fmt_age(now - last['ts'])} назад)")
+    kb = [
+        [InlineKeyboardButton(f"{'🔔' if st['enabled'] else '🔕'} Наблюдение: {'вкл' if st['enabled'] else 'выкл'}",
+                              callback_data="shp_toggle")],
+        [InlineKeyboardButton(f"🔄 Автозамена IP групп: {'вкл' if st['auto_replace'] else 'выкл'}",
+                              callback_data="shp_auto")],
+        [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int")],
+        [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
+        [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
+    ]
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def shp_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try:
+        with open(SHAPING_LOG_FILE) as f:
+            log = json.load(f)
+    except Exception:
+        log = []
+    lines = ["📜 <b>Журнал шейпинга</b> (последние 15)\n"]
+    if not log:
+        lines.append("<i>Срабатываний пока не было.</i>")
+    for e in reversed(log[-15:]):
+        t = datetime.fromtimestamp(e["ts"], TM_TZ).strftime("%d.%m %H:%M")
+        lines.append(f"<b>{t}</b> {escape(e.get('title', ''))} · <code>{e.get('ip')}</code>\n"
+                     f"  прожил {_fmt_age(e.get('age_s', 0))}, трафик {e.get('traffic_gb', 0)} ГБ, "
+                     f"роутеров {e.get('routers', '?')} → {escape(e.get('action', ''))}")
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")]]))
 
 
 async def auto_ip_switch_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -16456,6 +16802,45 @@ async def gost_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
+def _sync_pool_to_gost() -> str:
+    """Make every Auto IP pool server visible in GOST servers.
+
+    Servers added straight to the pool (e.g. group IPs from the IP-finder
+    bot) never got a GOST record, and "Заменить IP" in Auto IP never renamed
+    the GOST one — the two lists drifted apart. For each pool IP missing in
+    GOST: if a GOST record with the same label sits on an IP that is no
+    longer in the pool, it is the same server with an old floating IP —
+    rename it (rules kept). Otherwise add a record with the pool's SSH creds.
+    Returns a short note of what was done, or ''."""
+    servers = load_gost_servers()
+    pool = load_ip_pool()
+    pool_ips = {e["ip"] for e in pool}
+    moved, added = [], []
+    for e in pool:
+        ip = e["ip"]
+        if ip in servers:
+            continue
+        label = e.get("label", "")
+        stale = [old for old, srv in servers.items()
+                 if old not in pool_ips and label and srv.get("label") == label]
+        if len(stale) == 1:
+            servers[ip] = servers.pop(stale[0])
+            moved.append(f"{stale[0]} → {ip}")
+        else:
+            servers[ip] = {"ssh_user": e.get("ssh_user", "root"), "ssh_pass": e.get("ssh_pass", ""),
+                           "label": label or ip, "rules": []}
+            added.append(ip)
+    if not (moved or added):
+        return ""
+    save_gost_servers(servers)
+    parts = []
+    if moved:
+        parts.append("обновлён IP: " + ", ".join(moved))
+    if added:
+        parts.append("добавлены из Авто IP: " + ", ".join(added))
+    return "Синхронизировано с Авто IP — " + "; ".join(parts)
+
+
 async def gost_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -16466,41 +16851,41 @@ async def gost_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [[InlineKeyboardButton("➕ Добавить", callback_data='gost_add'),
                   InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
         return
-    # Build ISP map from Auto IP pool
+    sync_note = _sync_pool_to_gost()
+    servers = load_gost_servers()
+    # Classify like the Auto IP pool so both screens read the same
     pool = load_ip_pool()
     ip_isp_map = {e["ip"]: e.get("isp", "all") for e in pool}
-    # Group servers by ISP
-    groups = {"agts": [], "telekom": [], "all": []}
+    g_ips = group_ips()
+    groups = {"_grp": [], "grp": [], "agts": [], "telekom": [], "all": [], "_none": []}
     for ip, info in servers.items():
         label = info.get("label", ip)
         rlabel = _gost_rules_label(info)
-        isp_tag = ip_isp_map.get(ip, "all")
-        line = f"• <code>{ip}</code> — {label} ({rlabel})"
-        groups.setdefault(isp_tag, []).append((ip, info, line))
+        if ip in g_ips:
+            tag = "_grp"
+            line = f"• <code>{ip}</code> — {label} ({rlabel}) 👥 <b>{escape(g_ips[ip])}</b>"
+        else:
+            tag = ip_isp_map.get(ip, "_none")
+            line = f"• <code>{ip}</code> — {label} ({rlabel})"
+        groups.setdefault(tag, []).append((ip, info, line))
     lines = []
-    has_isp = bool(groups.get("agts") or groups.get("telekom"))
-    if has_isp:
-        if groups.get("agts"):
-            lines.append("━━━ 🏢 <b>АГТС</b> ━━━")
-            lines.extend(item[2] for item in groups["agts"])
-        if groups.get("telekom"):
-            lines.append("━━━ 📡 <b>Телеком</b> ━━━")
-            lines.extend(item[2] for item in groups["telekom"])
-        if groups.get("all"):
-            lines.append("━━━ 🌐 <b>Все</b> ━━━")
-            lines.extend(item[2] for item in groups["all"])
-    else:
-        for ip, info in servers.items():
-            label = info.get("label", ip)
-            rlabel = _gost_rules_label(info)
-            lines.append(f"• <code>{ip}</code> — {label} ({rlabel})")
+    if sync_note:
+        lines.append(f"<i>{sync_note}</i>\n")
+    titles = [("_grp", "👥 <b>Закреплены за группами</b>"), ("grp", "👥 <b>Запас для групп</b>"),
+              ("agts", "🏢 <b>АГТС</b>"), ("telekom", "📡 <b>Телеком</b>"),
+              ("all", "🏢📡 <b>АГТС+Телеком</b>"), ("_none", "⚪ <b>Не в пуле Авто IP</b>")]
+    has_isp = True
+    for tag, title in titles:
+        if groups.get(tag):
+            lines.append(f"━━━ {title} ━━━")
+            lines.extend(item[2] for item in groups[tag])
     # Build buttons in same ISP order
     kb = []
     if has_isp:
-        for tag in ["agts", "telekom", "all"]:
+        for tag, _t in titles:
             for ip, info, _ in groups.get(tag, []):
                 label = info.get("label", ip)
-                isp_icon = {"agts": "🏢", "telekom": "📡"}.get(tag, "")
+                isp_icon = {"agts": "🏢", "telekom": "📡", "_grp": "👥", "grp": "👥"}.get(tag, "")
                 btn_label = f"✏️ {isp_icon} {ip} ({label})" if isp_icon else f"✏️ {ip} ({label})"
                 kb.append([InlineKeyboardButton(btn_label, callback_data=f'gost_edit:{ip}'),
                            InlineKeyboardButton("🗑️", callback_data=f'gost_del:{ip}')])
@@ -18966,6 +19351,7 @@ def main():
     loop.create_task(time_file_writer(app))
     loop.create_task(tunnel_watchdog(app))
     loop.create_task(ipsrc_pending_watcher(app))
+    loop.create_task(shaping_watch(app))
     app.run_polling()
 
 if __name__ == '__main__':
