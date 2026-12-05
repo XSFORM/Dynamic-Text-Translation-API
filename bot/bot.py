@@ -10598,8 +10598,18 @@ SPEED_UDP_PORT = 9         # discard; the router drops it, tun0 still counts it
 SPEED_UDP_PAYLOAD = 1200   # stays under the tunnel MTU, no fragmentation
 
 
-def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25):
-    """Send a paced UDP stream to `ip` until `stop` is set (or max_s)."""
+SPEED_UDP_DELAY = 2.5      # start the stream after the router's CPU sample
+
+
+def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25,
+               delay: float = SPEED_UDP_DELAY):
+    """Send a paced UDP stream to `ip` until `stop` is set (or max_s).
+
+    Starts after `delay` seconds: the router samples its CPU in the first
+    second of the command, and if our stream is already flowing it measures
+    the cost of decrypting our own test (anna-ofis read 84%)."""
+    if stop.wait(delay):
+        return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     payload = os.urandom(SPEED_UDP_PAYLOAD)
     pps = mbps * 1_000_000 / 8 / SPEED_UDP_PAYLOAD
