@@ -10681,7 +10681,7 @@ def _speed_udp_cmd(seconds: int, warmup: int = None) -> str:
            "B=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8\",\"$5+$6}' /proc/stat); "
            "echo \"CPU:$A,$B\"; ")
     return (cpu +
-            'IF=tun0; [ -d /sys/class/net/tun0 ] || IF=ppp0; '
+            'IF=tun0; grep -q "^ *tun0:" /proc/net/dev || IF=ppp0; '
             'rx() { sed -n "s/^ *$IF: *//p" /proc/net/dev | awk \'{print $1}\'; }; '
             f'sleep {SPEED_WARMUP if warmup is None else warmup}; R1=$(rx); sleep {seconds}; R2=$(rx); '
             f'echo "rx:{seconds}:${{R1:-x}}:${{R2:-x}}"')
@@ -10721,7 +10721,7 @@ def _speed_timed_cmd(url: str, seconds: int) -> str:
            "echo \"CPU:$A,$B\"; ")
     return (
         cpu +
-        'IF=tun0; [ -d /sys/class/net/tun0 ] || IF=ppp0; '
+        'IF=tun0; grep -q "^ *tun0:" /proc/net/dev || IF=ppp0; '
         'rx() { sed -n "s/^ *$IF: *//p" /proc/net/dev | awk \'{print $1}\'; }; '
         f'if command -v curl >/dev/null 2>&1; then G="curl -s"; else G="wget -q -O -"; fi; '
         f'P=""; for i in {ids}; do $G "{url}" >/dev/null 2>&1 & P="$P $!"; done; '
@@ -15812,10 +15812,10 @@ def _ip_traffic_gb(routers_list: list) -> float:
 
 
 async def _shp_probe(cn: str):
-    """Light UDP probe of one router -> (mbps or None, cpu or None)."""
+    """Light UDP probe of one router -> (mbps or None, cpu or None, reason)."""
     vpn_ip = get_router_ip(cn)
     if not vpn_ip:
-        return None, None
+        return None, None, "нет IP туннеля"
     stop = threading.Event()
     blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SHAPING_PROBE_MBPS, stop))
     try:
@@ -15832,12 +15832,14 @@ async def _shp_probe(cn: str):
         except Exception:
             pass
     if not ok:
-        return None, None
+        return None, None, "SSH не ответил"
     cpu = _parse_cpu_busy(out)
     mbps, txt = _parse_speed(out)
-    if "rx:" not in out or txt == "нет туннеля":
-        return None, cpu
-    return mbps, cpu
+    if "rx:" not in out:
+        return None, cpu, "нет ответа скрипта"
+    if txt == "нет туннеля":
+        return None, cpu, "не найден интерфейс туннеля"
+    return mbps, cpu, ""
 
 
 async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
@@ -15892,12 +15894,14 @@ async def _shp_pass(app, st: dict):
         # idle routers first: their reading is the line, not their own load
         cands.sort(key=lambda c: st["cpu"].get(c, 50))
         probes = []
+        errs = []
         verdict = None   # True = slow, False = fine
         for cn in cands[:3]:
-            mbps, cpu = await _shp_probe(cn)
+            mbps, cpu, why = await _shp_probe(cn)
             if cpu is not None:
                 st["cpu"][cn] = cpu
             if mbps is None:
+                errs.append(f"{cn}: {why}")
                 continue
             probes.append([cn, round(mbps, 1), cpu])
             if mbps >= thr:
@@ -15907,7 +15911,7 @@ async def _shp_pass(app, st: dict):
                 verdict = True      # slow on a free router: believe it
                 break
             # slow but busy router — try another one before deciding
-        st["last"][key] = {"ts": now, "ip": ip, "probes": probes, "slow": verdict}
+        st["last"][key] = {"ts": now, "ip": ip, "probes": probes, "slow": verdict, "errs": errs}
         if verdict is None:
             continue
         if not verdict:
@@ -15978,7 +15982,8 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"  {escape(title)} · <code>{ip}</code> — ещё не мерили")
             continue
         mark = {True: "🐌", False: "✅", None: "❔"}[last.get("slow")]
-        pr = ", ".join(f"{c} {m}" for c, m, _ in last.get("probes", [])) or "нет ответа"
+        pr = ", ".join(f"{c} {m}" for c, m, _ in last.get("probes", [])) or \
+            ("нет ответа: " + "; ".join(last.get("errs", [])[:2]) if last.get("errs") else "нет ответа")
         lines.append(f"  {mark} {escape(title)} · <code>{last.get('ip')}</code> — {escape(pr)} "
                      f"({_fmt_age(now - last['ts'])} назад)")
     kb = [
