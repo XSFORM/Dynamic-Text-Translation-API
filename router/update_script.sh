@@ -45,6 +45,18 @@ TUN_IFACE="tun0"
 OPT_CONNECT_TIMEOUT=10
 OPT_HAND_WINDOW=25
 OPT_RESOLV_RETRY=5
+# Tuned on the admin's router and now rolled out to every router:
+#   mssfix          - keep TCP segments small enough that, with obfuscation
+#                     overhead, tunnel packets are not fragmented on the way
+#   connect-retry   - retry every 10 s, never wait more than 60 s (default
+#                     backs off to 5 min — too slow after an IP change)
+#   explicit-exit-notify - tell the server on disconnect so it frees the
+#                     session at once (UDP only: OpenVPN rejects it on TCP)
+#   txqueuelen      - a bit more queue on tun0 for traffic bursts
+OPT_MSSFIX=1400
+OPT_CONNECT_RETRY="10 60"
+OPT_EXIT_NOTIFY=3
+OPT_TXQUEUELEN=200
 
 # Markers for managed block in flash config
 MARK_START="# vpn-update managed block start"
@@ -430,6 +442,12 @@ storage_conf_sync() {
     echo "connect-timeout $OPT_CONNECT_TIMEOUT"
     echo "hand-window $OPT_HAND_WINDOW"
     echo "resolv-retry $OPT_RESOLV_RETRY"
+    echo "connect-retry $OPT_CONNECT_RETRY"
+    echo "txqueuelen $OPT_TXQUEUELEN"
+    if [ "$_sc_proto" = "udp" ]; then
+      echo "mssfix $OPT_MSSFIX"
+      echo "explicit-exit-notify $OPT_EXIT_NOTIFY"
+    fi
     echo "$MARK_END"
   } > "$_sc_tmp"
 
@@ -444,6 +462,8 @@ storage_conf_sync() {
       [ "$_skip" -eq 1 ] && continue
       # Also skip bare remote lines outside markers (legacy cleanup)
       echo "$_l" | grep -q '^remote ' && continue
+      # Options now managed above: drop hand-added copies (no duplicates)
+      echo "$_l" | grep -qE '^(mssfix|connect-retry|explicit-exit-notify|txqueuelen)( |$)' && continue
       echo "$_l" >> "$_sc_tmp"
     done < "$STORAGE_CONF"
   fi
@@ -470,6 +490,16 @@ ensure_runtime_opts() {
 "
   grep -q '^resolv-retry ' "$RUNTIME_CONF" || _add="${_add}resolv-retry $OPT_RESOLV_RETRY
 "
+  grep -q '^connect-retry ' "$RUNTIME_CONF" || _add="${_add}connect-retry $OPT_CONNECT_RETRY
+"
+  grep -q '^txqueuelen ' "$RUNTIME_CONF" || _add="${_add}txqueuelen $OPT_TXQUEUELEN
+"
+  if [ "${VPN_PROTO:-udp}" = "udp" ]; then
+    grep -q '^mssfix ' "$RUNTIME_CONF" || _add="${_add}mssfix $OPT_MSSFIX
+"
+    grep -q '^explicit-exit-notify ' "$RUNTIME_CONF" || _add="${_add}explicit-exit-notify $OPT_EXIT_NOTIFY
+"
+  fi
   [ -z "$_add" ] && return 0
   printf '%s' "$_add" >> "$RUNTIME_CONF"
   log "runtime: added fast timeouts"
