@@ -15132,6 +15132,49 @@ async def auto_ip_replace_menu(update: Update, context: ContextTypes.DEFAULT_TYP
     await safe_edit_text(q, context, "🔄 <b>Заменить IP</b>\nВыберите какой IP заменить:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
+def pool_replace_ip(old_ip: str, new_ip: str, reason: str = "",
+                    move_gost: bool = True, creds_from_gost: bool = False):
+    """Same server, new address: move one pool entry from old_ip to new_ip and
+    make everything that pointed at old_ip follow it.
+
+      1) ip_pool.json — entry["ip"] = new_ip (label/creds/isp tag are kept);
+         creds_from_gost=True also copies ssh_user/ssh_pass/label from the
+         GOST record that already sits under new_ip (wizard flow)
+      2) the general RR file (+ PPTP file when PPTP is on) if it held old_ip
+      3) ISP files and IP groups via _replace_isp_current
+      4) move_gost=True moves the GOST record old_ip -> new_ip
+      5) reason != "" writes one history line
+
+    Returns the updated pool entry, or None if old_ip is not in the pool
+    (then nothing at all is changed)."""
+    pool = load_ip_pool()
+    entry = next((e for e in pool if e["ip"] == old_ip), None)
+    if entry is None:
+        return None
+    entry["ip"] = new_ip
+    if creds_from_gost:
+        srv = load_gost_servers().get(new_ip)
+        if srv:
+            entry["ssh_user"] = srv["ssh_user"]
+            entry["ssh_pass"] = srv["ssh_pass"]
+            entry["label"] = srv.get("label", entry.get("label", ""))
+    save_ip_pool(pool)
+    current = rr_read_file(RR_IP_FILE, "").strip()
+    if current == old_ip:
+        rr_write_file(RR_IP_FILE, new_ip)
+        if auto_ip_state.get("pptp"):
+            rr_write_file(RR_PPTP_IP_FILE, new_ip)
+    _replace_isp_current(old_ip, new_ip)
+    if move_gost:
+        servers = load_gost_servers()
+        if old_ip in servers and new_ip not in servers:
+            servers[new_ip] = servers.pop(old_ip)
+            save_gost_servers(servers)
+    if reason:
+        rr_append_history(f"POOL: {old_ip} -> {new_ip} {reason}".strip())
+    return entry
+
+
 async def auto_ip_replace_start(update: Update, context: ContextTypes.DEFAULT_TYPE, old_ip: str):
     """Ask for the new IP to replace the old one."""
     q = update.callback_query
@@ -15163,29 +15206,11 @@ async def auto_ip_replace_receive(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text("Неверный IP/домен. Повторите или /start для отмены.")
         context.user_data['await_aip_replace'] = old_ip
         return
-    pool = load_ip_pool()
-    found = False
-    for entry in pool:
-        if entry["ip"] == old_ip:
-            entry["ip"] = new_ip
-            found = True
-            break
-    if not found:
+    # pool + RR/ISP/group files + GOST record, all in one place
+    entry = pool_replace_ip(old_ip, new_ip)
+    if entry is None:
         await update.message.reply_text(f"IP {old_ip} не найден в пуле.")
         return
-    save_ip_pool(pool)
-    # Update current IP files if the replaced IP was active
-    current = rr_read_file(RR_IP_FILE, "").strip()
-    if current == old_ip:
-        rr_write_file(RR_IP_FILE, new_ip)
-        if auto_ip_state.get("pptp"):
-            rr_write_file(RR_PPTP_IP_FILE, new_ip)
-    _replace_isp_current(old_ip, new_ip)
-    # Keep GOST in step: same server, new floating IP — move its record
-    servers = load_gost_servers()
-    if old_ip in servers and new_ip not in servers:
-        servers[new_ip] = servers.pop(old_ip)
-        save_gost_servers(servers)
     label = entry.get("label", "")
     name = f" ({label})" if label else ""
     await update.message.reply_text(
@@ -18087,29 +18112,8 @@ async def wiz_aip_replace(update: Update, context: ContextTypes.DEFAULT_TYPE, ol
     """Wizard: replace old IP with new IP in Auto IP pool."""
     q = update.callback_query
     await q.answer()
-    pool = load_ip_pool()
-    found = False
-    for entry in pool:
-        if entry["ip"] == old_ip:
-            entry["ip"] = new_ip
-            # Also update credentials from GOST servers if available
-            servers = load_gost_servers()
-            srv = servers.get(new_ip)
-            if srv:
-                entry["ssh_user"] = srv["ssh_user"]
-                entry["ssh_pass"] = srv["ssh_pass"]
-                entry["label"] = srv.get("label", entry.get("label", ""))
-            found = True
-            break
-    if found:
-        save_ip_pool(pool)
-        # Update current IP files if the replaced IP was active
-        current = rr_read_file(RR_IP_FILE, "").strip()
-        if current == old_ip:
-            rr_write_file(RR_IP_FILE, new_ip)
-            if auto_ip_state.get("pptp"):
-                rr_write_file(RR_PPTP_IP_FILE, new_ip)
-        _replace_isp_current(old_ip, new_ip)
+    # GOST record is already under new_ip here: take creds from it, don't move it
+    if pool_replace_ip(old_ip, new_ip, move_gost=False, creds_from_gost=True) is not None:
         msg = f"✅ Авто IP обновлён:\n<code>{old_ip}</code> → <code>{new_ip}</code>"
     else:
         msg = f"IP <code>{old_ip}</code> не найден в пуле Авто IP."
