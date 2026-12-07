@@ -1525,7 +1525,7 @@ TUNNEL_WATCH_REPORT_GAP_S = 24 * 3600   # same router's SSH failure: once a day 
 
 def tunnel_watch_enabled() -> bool:
     try:
-        with open(TUNNEL_WATCH_FILE) as f:
+        with open(TUNNEL_WATCH_FILE, encoding="utf-8") as f:
             return bool(json.load(f).get("enabled", True))
     except Exception:
         return True
@@ -5073,7 +5073,7 @@ LAG_NOTIFY_BUTTONS = 6   # per-router "update" buttons in one message
 
 def _lag_notify_load() -> dict:
     try:
-        with open(LAG_NOTIFY_FILE) as f:
+        with open(LAG_NOTIFY_FILE, encoding="utf-8") as f:
             d = json.load(f)
     except Exception:
         d = {}
@@ -15274,7 +15274,7 @@ _IPG_ID_RE = re.compile(r"^[a-z0-9]{1,12}$")
 def load_ip_groups() -> dict:
     """{gid: {"name": str, "ip": str, "routers": [cn, ...]}}"""
     try:
-        with open(IP_GROUPS_FILE) as f:
+        with open(IP_GROUPS_FILE, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
@@ -15362,7 +15362,7 @@ IP_SRC_PENDING_FILE = "/root/monitor_bot/ip_src_pending.json"
 
 def _ipsrc_pending_load() -> list:
     try:
-        with open(IP_SRC_PENDING_FILE) as f:
+        with open(IP_SRC_PENDING_FILE, encoding="utf-8") as f:
             return list(json.load(f))
     except Exception:
         return []
@@ -15747,7 +15747,7 @@ SHAPING_INTERVALS = (20, 30, 60)
 
 def _shp_load() -> dict:
     try:
-        with open(SHAPING_FILE) as f:
+        with open(SHAPING_FILE, encoding="utf-8") as f:
             st = json.load(f)
     except Exception:
         st = {}
@@ -15770,7 +15770,7 @@ def _shp_save(st: dict):
 
 def _shp_log_add(entry: dict):
     try:
-        with open(SHAPING_LOG_FILE) as f:
+        with open(SHAPING_LOG_FILE, encoding="utf-8") as f:
             log = json.load(f)
     except Exception:
         log = []
@@ -16022,7 +16022,7 @@ async def shp_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def shp_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     try:
-        with open(SHAPING_LOG_FILE) as f:
+        with open(SHAPING_LOG_FILE, encoding="utf-8") as f:
             log = json.load(f)
     except Exception:
         log = []
