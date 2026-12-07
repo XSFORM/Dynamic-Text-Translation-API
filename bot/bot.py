@@ -9414,6 +9414,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_account_delete(update, context, data[len('aws_acc_delyes:'):], True)
     elif data.startswith('aws_acc_del:'):
         await aws_account_delete(update, context, data[len('aws_acc_del:'):], False)
+    elif data == 'aws_swap':
+        await aws_swap_menu(update, context)
+    elif data.startswith('aws_sw:'):
+        await aws_swap_confirm(update, context, data[len('aws_sw:'):])
+    elif data.startswith('aws_swyes:'):
+        asyncio.create_task(aws_swap_run(update, context, data[len('aws_swyes:'):]))
+    elif data == 'aws_log':
+        await aws_log_view(update, context)
     elif data == 'aws_bl':
         await aws_bl_menu(update, context)
     elif data.startswith('aws_bl_sec:'):
@@ -15603,6 +15611,323 @@ async def aws_bl_clear(update: Update, context: ContextTypes.DEFAULT_TYPE, secti
     await aws_bl_section(update, context, section, "🧹 Раздел очищен.")
 
 
+# --- swap engine: new static IP on the SAME instance ---
+AWS_SWAP_LOG_FILE = "/root/monitor_bot/aws_swap_log.json"
+AWS_SETTINGS_FILE = "/root/monitor_bot/aws_settings.json"
+AWS_SWAP_MAX_ATTEMPTS = 20
+AWS_SWAP_SETTLE_S = 20          # wait after attach before probing the new IP
+AWS_OWN_IP_PREFIX = "rr-ip-"    # static IPs this bot allocates (only these get swept)
+AWS_REASONS = {"blocked": "блокировка", "shaping": "шейпинг", "manual": "вручную"}
+aws_swapping = set()            # (account, region, instance) being swapped right now
+
+
+def aws_settings() -> dict:
+    try:
+        with open(AWS_SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d.setdefault("autoswap", False)
+    return d
+
+
+def aws_save_settings(d: dict):
+    atomic_write(AWS_SETTINGS_FILE, json.dumps(d, ensure_ascii=False))
+
+
+def _aws_key(link: dict) -> tuple:
+    return (link.get("account"), link.get("region"), link.get("instance"))
+
+
+def aws_is_swapping(ip: str) -> bool:
+    """True while the instance behind pool IP `ip` is getting a new address.
+    Auto IP / shaping must not pick such an IP as a spare."""
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    return bool(e and e.get("aws") and _aws_key(e["aws"]) in aws_swapping)
+
+
+def _aws_log_add(entry: dict):
+    try:
+        with open(AWS_SWAP_LOG_FILE, encoding="utf-8") as f:
+            log = json.load(f)
+        if not isinstance(log, list):
+            log = []
+    except Exception:
+        log = []
+    log.append(entry)
+    atomic_write(AWS_SWAP_LOG_FILE, json.dumps(log[-200:], ensure_ascii=False))
+
+
+def _pool_set_static_name(ip: str, name):
+    pool = load_ip_pool()
+    for e in pool:
+        if e["ip"] == ip and e.get("aws"):
+            e["aws"]["static_ip_name"] = name
+    save_ip_pool(pool)
+
+
+async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
+    """Give the instance behind pool IP `old_ip` a working new static IP.
+
+    reason: "blocked" | "shaping" | "manual". Automatic reasons run only when
+    autoswap is on; "manual" always runs. progress: optional async fn(line).
+
+    Per attempt: pick a free static IP of the same account/region that is not
+    blacklisted (allocate one if there is none) -> detach the current one ->
+    attach the new one -> release the old one -> pool_replace_ip (pool, ISP
+    files, IP groups, GOST follow) -> wait -> probe from the server by root
+    password (check_front_status). blocked -> blacklist it and try again;
+    front_down twice -> stop (the server, not the IP, is the problem).
+
+    Returns {"ok", "skipped", "old_ip", "new_ip", "attempts", "tried", "error", "label"}."""
+    res = {"ok": False, "skipped": False, "old_ip": old_ip, "new_ip": old_ip,
+           "attempts": 0, "tried": [], "error": "", "label": "", "reason": reason}
+
+    async def say(line):
+        if progress:
+            try:
+                await progress(line)
+            except Exception:
+                pass
+
+    entry = next((e for e in load_ip_pool() if e["ip"] == old_ip), None)
+    if not entry or not entry.get("aws"):
+        res.update(skipped=True, error="IP не привязан к AWS")
+        return res
+    res["label"] = entry.get("label", "")
+    if reason != "manual" and not aws_settings().get("autoswap"):
+        res.update(skipped=True, error="автозамена AWS выключена")
+        return res
+    link = dict(entry["aws"])
+    key = _aws_key(link)
+    if key in aws_swapping:
+        res.update(skipped=True, error="замена этого сервера уже идёт")
+        return res
+    acc = aws_account(link.get("account"))
+    if not acc:
+        res.update(skipped=True, error="аккаунт AWS не найден в боте")
+        return res
+    region, instance = link["region"], link["instance"]
+    user, pwd = entry.get("ssh_user", "root"), entry.get("ssh_pass", "")
+    label = res["label"]
+
+    aws_swapping.add(key)
+    started = time.time()
+    try:
+        if reason in ("blocked", "shaping"):
+            bl_add(old_ip, reason, label)
+        current_ip = old_ip
+        seen = {old_ip}
+        skip_names = set()
+        settle = AWS_SWAP_SETTLE_S
+
+        for attempt in range(1, AWS_SWAP_MAX_ATTEMPTS + 1):
+            res["attempts"] = attempt
+            ok, statics = await asyncio.to_thread(aws_list_static_ips, acc, region)
+            if not ok:
+                res["error"] = f"AWS: {statics}"
+                return res
+            attached = next((s for s in statics if s["attached_to"] == instance), None)
+            spare = next((s for s in statics if not s["attached_to"]
+                          and s["name"] not in skip_names), None)
+            ours = False
+            if spare:
+                cand = spare
+                await say(f"[{attempt}] 🔁 Беру свободный {cand['ip']}")
+            else:
+                name = AWS_OWN_IP_PREFIX + os.urandom(4).hex()
+                ok, ip = await asyncio.to_thread(aws_allocate_static_ip, acc, region, name)
+                if not ok:
+                    res["error"] = f"не удалось заказать IP: {ip}"
+                    return res
+                cand, ours = {"name": name, "ip": ip, "attached_to": None}, True
+                await say(f"[{attempt}] 📦 Заказан {ip}")
+
+            why = bl_hit(cand["ip"]) or ("уже был в этой замене" if cand["ip"] in seen else "")
+            if why:
+                res["tried"].append((cand["ip"], why))
+                await say(f"[{attempt}] 🚫 {cand['ip']} — {why}, отбрасываю")
+                skip_names.add(cand["name"])
+                if ours:
+                    await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
+                continue
+            seen.add(cand["ip"])
+
+            if attached:
+                ok, err = await asyncio.to_thread(aws_detach_static_ip, acc, region, attached["name"])
+                if not ok:
+                    if ours:
+                        await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
+                    res["error"] = f"не удалось отвязать {attached['ip']}: {err}"
+                    return res
+            ok, err = await asyncio.to_thread(aws_attach_static_ip, acc, region, cand["name"], instance)
+            if not ok:
+                if attached:   # put the old one back so the server keeps an address
+                    await asyncio.to_thread(aws_attach_static_ip, acc, region, attached["name"], instance)
+                if ours:
+                    await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
+                res["error"] = f"не удалось привязать {cand['ip']}: {err}"
+                return res
+            if attached:
+                await asyncio.to_thread(aws_release_static_ip, acc, region, attached["name"])
+
+            pool_replace_ip(current_ip, cand["ip"], f"(AWS {AWS_REASONS.get(reason, reason)}, попытка {attempt})")
+            _pool_set_static_name(cand["ip"], cand["name"])
+            current_ip = res["new_ip"] = cand["ip"]
+            await say(f"[{attempt}] ⏳ {cand['ip']} на сервере, жду {settle} с и проверяю...")
+
+            await asyncio.sleep(settle)
+            status, _ = await asyncio.to_thread(check_front_status, cand["ip"], user, pwd)
+            if status == "front_down":
+                await say(f"[{attempt}] ⏳ Пока нет SSH, жду ещё {settle} с...")
+                await asyncio.sleep(settle)
+                status, _ = await asyncio.to_thread(check_front_status, cand["ip"], user, pwd)
+            if status == "ok":
+                res["tried"].append((cand["ip"], "рабочий"))
+                res["ok"] = True
+                return res
+            if status == "front_down":
+                res["tried"].append((cand["ip"], "нет SSH"))
+                res["error"] = (f"после смены IP на {cand['ip']} сервер недоступен по SSH — "
+                                f"похоже, проблема не в IP")
+                return res
+            res["tried"].append((cand["ip"], "заблокирован"))
+            bl_add(cand["ip"], "blocked", label)
+            await say(f"[{attempt}] 🔴 {cand['ip']} тоже заблокирован, дальше...")
+
+        res["error"] = f"{AWS_SWAP_MAX_ATTEMPTS} попыток без рабочего IP"
+        return res
+    except Exception as e:
+        res["error"] = f"сбой: {_aws_err(e)}"
+        return res
+    finally:
+        aws_swapping.discard(key)
+        _aws_log_add({"ts": int(started), "dur": int(time.time() - started), "label": label,
+                      "reason": reason, "old": old_ip, "new": res["new_ip"], "ok": res["ok"],
+                      "skipped": res["skipped"], "attempts": res["attempts"],
+                      "tried": res["tried"], "error": res["error"]})
+
+
+def aws_result_text(res: dict) -> str:
+    lb = f" ({escape(res['label'])})" if res.get("label") else ""
+    why = AWS_REASONS.get(res.get("reason"), res.get("reason", ""))
+    if res["ok"]:
+        return (f"☁️ <b>AWS: IP заменён</b>{lb}\n<code>{res['old_ip']}</code> ({why}) → "
+                f"<code>{res['new_ip']}</code>\nПопыток: {res['attempts']}")
+    if res["skipped"]:
+        return f"☁️ AWS{lb}: замена не запускалась — {escape(res['error'])}"
+    tried = "\n".join(f"  • <code>{ip}</code> — {escape(w)}" for ip, w in res["tried"][-20:])
+    return (f"⚠️ <b>AWS: рабочий IP не найден</b>{lb}\n"
+            f"Было: <code>{res['old_ip']}</code> ({why}) · сейчас на сервере: <code>{res['new_ip']}</code>\n"
+            f"Причина: {escape(res['error'])}\n" + (f"Пробовали:\n{tried}" if tried else ""))
+
+
+async def aws_static_sweeper(app):
+    """Once a day release static IPs that THIS bot allocated (rr-ip-*) and that
+    are attached to nothing — left over after a crash or a restart mid-swap.
+    IPs bought by hand (allzadaca etc.) are never touched."""
+    await asyncio.sleep(600)
+    while True:
+        released = []
+        for acc in load_aws_accounts():
+            for region in acc.get("regions") or [AWS_DEFAULT_REGION]:
+                ok, statics = await asyncio.to_thread(aws_list_static_ips, acc, region)
+                if not ok:
+                    continue
+                for s in statics:
+                    if s["attached_to"] or not s["name"].startswith(AWS_OWN_IP_PREFIX):
+                        continue
+                    if any(k[0] == acc["id"] and k[1] == region for k in aws_swapping):
+                        continue   # a swap in this account/region may be using it right now
+                    ok2, _ = await asyncio.to_thread(aws_release_static_ip, acc, region, s["name"])
+                    if ok2:
+                        released.append(f"{acc.get('note', acc['id'])}: {s['ip']}")
+        if released:
+            try:
+                await app.bot.send_message(ADMIN_ID, "🧹 AWS: освобождены висящие IP бота:\n" +
+                                           "\n".join(released))
+            except Exception:
+                pass
+        await asyncio.sleep(24 * 3600)
+
+
+async def aws_swap_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    pool = [e for e in load_ip_pool() if e.get("aws")]
+    kb = []
+    for i, e in enumerate(load_ip_pool()):
+        if not e.get("aws"):
+            continue
+        busy = " ⏳" if _aws_key(e["aws"]) in aws_swapping else ""
+        kb.append([InlineKeyboardButton(f"{e['ip']} ({e.get('label', '')}){busy}",
+                                        callback_data=f"aws_sw:{i}")])
+    kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
+    text = ("🔁 <b>Заменить IP через AWS</b>\nВыберите сервер. Новый IP будет поставлен на этот же "
+            "сервер, старый — освобождён." if pool else "Нет серверов, привязанных к AWS.")
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+def _aws_pool_entry_by_index(idx: str):
+    pool = load_ip_pool()
+    try:
+        e = pool[int(idx)]
+    except (ValueError, IndexError):
+        return None
+    return e if e.get("aws") else None
+
+
+async def aws_swap_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: str):
+    q = update.callback_query
+    e = _aws_pool_entry_by_index(idx)
+    if not e:
+        await aws_swap_menu(update, context)
+        return
+    await safe_edit_text(q, context,
+        f"🔁 Заменить IP <code>{e['ip']}</code> ({escape(e.get('label', ''))})?\n\n"
+        f"Старый IP будет освобождён в AWS (в чёрный список не попадёт). Если он сейчас у кого-то "
+        f"в работе — роутеры перейдут на новый вместе с ним.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Да, заменить", callback_data=f"aws_swyes:{e['ip']}")],
+            [InlineKeyboardButton("◀️ Нет", callback_data="aws_swap")]]))
+
+
+async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+    q = update.callback_query
+    log = [f"🔁 Замена {ip}..."]
+
+    async def progress(line):
+        log.append(line)
+        await safe_edit_text(q, context, "\n".join(log[-14:]))
+
+    await safe_edit_text(q, context, log[0])
+    res = await aws_swap_ip(ip, "manual", progress)
+    await safe_edit_text(q, context, aws_result_text(res), parse_mode="HTML",
+                         reply_markup=_aws_back_kb())
+
+
+async def aws_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try:
+        with open(AWS_SWAP_LOG_FILE, encoding="utf-8") as f:
+            log = json.load(f)
+    except Exception:
+        log = []
+    lines = ["📜 <b>Журнал замен AWS</b> (последние 15)", ""]
+    for x in reversed(log[-15:]):
+        when = datetime.fromtimestamp(x.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M")
+        mark = "✅" if x.get("ok") else ("⏭" if x.get("skipped") else "⚠️")
+        why = AWS_REASONS.get(x.get("reason"), x.get("reason", ""))
+        tail = f"{x.get('new')}" if x.get("ok") else escape(x.get("error", ""))
+        lines.append(f"{mark} {when} {escape(x.get('label', ''))} · {x.get('old')} ({why}) → {tail} "
+                     f"· попыток {x.get('attempts', 0)}")
+    if not log:
+        lines.append("Пусто.")
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aws_back_kb())
+
+
 # --- UI ---
 
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
@@ -15628,6 +15953,8 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
     kb.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="aws_add"),
                InlineKeyboardButton("📋 Аккаунты", callback_data="aws_accs")])
+    kb.append([InlineKeyboardButton("🔁 Заменить IP сервера", callback_data="aws_swap"),
+               InlineKeyboardButton("📜 Журнал замен", callback_data="aws_log")])
     bl_total = sum(len(v) for v in _bl_load().values())
     kb.append([InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync"),
                InlineKeyboardButton(f"🚫 Чёрный список ({bl_total})", callback_data="aws_bl")])
@@ -20292,6 +20619,7 @@ def main():
     loop.create_task(tunnel_watchdog(app))
     loop.create_task(ipsrc_pending_watcher(app))
     loop.create_task(shaping_watch(app))
+    loop.create_task(aws_static_sweeper(app))
     app.run_polling()
 
 if __name__ == '__main__':
