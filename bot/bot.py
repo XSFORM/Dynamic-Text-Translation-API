@@ -10458,22 +10458,22 @@ async def ssh_isp_auto_gateway(update: Update, context: ContextTypes.DEFAULT_TYP
         # Bridged router (192.168.x.x) — use traceroute to detect ISP
         'elif [ "$a" = "192" -a "$b" = "168" ]; then '
         '  ip route add 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
-        '  tr=$(traceroute -n -m 3 -q 1 -w 2 8.8.8.8 2>/dev/null); '
+        '  tr=$(traceroute -n -m 5 -q 1 -w 2 8.8.8.8 2>/dev/null); '
         '  ip route del 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
-        # Parse hops 2 and 3 (skip hop 1 = bridge gateway)
-        '  hop=""; '
-        '  for line in $(echo "$tr" | tail -n +2 | sed -n "2,3p" | awk \'{print $2}\'); do '
-        '    [ "$line" != "*" ] && hop=$line && break; '
-        '  done; '
-        '  if [ -z "$hop" -o "$hop" = "*" ]; then echo "ISP:agts"; '
-        '  else '
-        '    ha=$(echo $hop | cut -d. -f1); '
-        '    hb=$(echo $hop | cut -d. -f2); '
-        '    if [ "$ha" = "217" -a "$hb" = "174" ]; then echo "ISP:telekom"; '
-        '    elif [ "$ha" = "119" -a "$hb" = "235" ]; then echo "ISP:telekom"; '
-        '    elif [ "$ha" = "10" ]; then echo "ISP:agts"; '
-        '    else echo "ISP:unknown:$hop"; fi; '
-        '  fi; '
+        # Look at hops 2..5 (hop 1 is the bridge itself). A Телеком network
+        # anywhere on the way wins; 10.x without Телеком means АГТС. Hops
+        # that stay silent prove nothing — many modems and ISP networks
+        # drop traceroute — so silence is "unknown", never "АГТС" (that
+        # rule mislabelled chaka-dom right after it moved to Телеком).
+        '  hops=$(echo "$tr" | tail -n +2 | sed -n "2,5p" | awk \'{print $2}\' | grep -v "^\\*$"); '
+        # 10.x behind a bridge is NOT АГТС-only: Телеком's new connections
+        # sit in 10.x too (chaka-dom: 192.168.31.1 -> 10.10.1.46). Only a
+        # 10.x gateway on the router itself (its own PPPoE) means АГТС.
+        '  if echo "$hops" | grep -qE "^(217\\.174|119\\.235)\\."; then echo "ISP:telekom"; '
+        '  elif echo "$hops" | grep -qE "^10\\."; then '
+        '    echo "ISP:unknown:$(echo "$hops" | grep -E "^10\\." | head -1) (10.x — АГТС или Телеком)"; '
+        '  elif [ -z "$hops" ]; then echo "ISP:unknown:traceroute_silent"; '
+        '  else echo "ISP:unknown:$(echo $hops | cut -d" " -f1)"; fi; '
         'elif [ "$a" = "172" ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] 2>/dev/null; then '
         '  echo "ISP:unknown:$gw"; '
         'elif [ -n "$gw" ]; then echo "ISP:unknown:$gw"; '
