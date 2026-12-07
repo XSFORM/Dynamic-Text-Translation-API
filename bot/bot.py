@@ -9414,6 +9414,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_account_delete(update, context, data[len('aws_acc_delyes:'):], True)
     elif data.startswith('aws_acc_del:'):
         await aws_account_delete(update, context, data[len('aws_acc_del:'):], False)
+    elif data == 'aws_auto_toggle':
+        await aws_toggle_autoswap(update, context)
     elif data == 'aws_swap':
         await aws_swap_menu(update, context)
     elif data.startswith('aws_sw:'):
@@ -14768,6 +14770,8 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
     if isp_label in ISP_LIST:
         ordered = _prefer_shared(ordered, isp_label)
     for entry in ordered:
+        if aws_is_swapping(entry["ip"]):
+            continue   # its server is getting a new address right now
         alt_ok = await asyncio.to_thread(
             ping_via_ssh, entry["ip"],
             entry["ssh_user"], entry["ssh_pass"],
@@ -14788,7 +14792,7 @@ def _group_spare_candidates(pool: list, exclude_gid: str) -> list:
             busy.add(g["ip"])
     spare = [e for e in pool if e.get("isp") == "grp" and e["ip"] not in busy]
     shared = [e for e in pool if e.get("isp", "all") == "all" and e["ip"] not in busy]
-    return spare + shared
+    return [e for e in spare + shared if not aws_is_swapping(e["ip"])]
 
 
 async def _auto_ip_check_groups(app, pool: list):
@@ -14815,6 +14819,8 @@ async def _auto_ip_check_groups(app, pool: list):
             auto_ip_fail_count[f"g:{gid}"] = 0
             auto_ip_down_count[f"g:{gid}"] = 0
             rr_append_history(f"AUTO-GROUP-{gid}: {cur} -> {new_ip} ({reason})")
+            if reason == "blocked":
+                aws_swap_bg(cur, "blocked")
             label = next((e.get("label", "") for e in pool if e["ip"] == new_ip), "")
             reason_text = "🚫 TM заблокировал" if reason == "blocked" else "⚠️ Хостинг недоступен"
             try:
@@ -14830,6 +14836,8 @@ async def _auto_ip_check_groups(app, pool: list):
             # reset, or the alarm would repeat every minute
             auto_ip_fail_count[f"g:{gid}"] = 0
             auto_ip_down_count[f"g:{gid}"] = 0
+            if reason == "blocked":
+                aws_swap_bg(cur, "blocked")   # no spare: a new IP on the same server is the way out
             try:
                 await app.bot.send_message(ADMIN_ID,
                     f"🚨 <b>Группа {escape(name)}: IP {cur} заблокирован, а замены нет!</b>\n"
@@ -14884,6 +14892,8 @@ async def auto_ip_monitor(app):
                         _apply_isp_ip(isp, new_ip)
                         # ISP mode: only update ISP-specific files, NOT general
                         rr_append_history(f"AUTO-{isp.upper()}: {old_ip} -> {new_ip} ({switch_reason})")
+                        if switch_reason == "blocked":
+                            aws_swap_bg(old_ip, "blocked")
                         auto_ip_fail_count[isp] = 0
                         auto_ip_down_count[isp] = 0
                         label_entry = next((e for e in pool if e["ip"] == new_ip), {})
@@ -14922,6 +14932,8 @@ async def auto_ip_monitor(app):
                         # All pool IPs for this ISP are down
                         auto_ip_fail_count[isp] = 0
                         auto_ip_down_count[isp] = 0
+                        if switch_reason == "blocked":
+                            aws_swap_bg(current_ip, "blocked")
                         try:
                             await app.bot.send_message(
                                 ADMIN_ID,
@@ -14956,6 +14968,8 @@ async def auto_ip_monitor(app):
                                 _rv["current_ip"] = new_ip
                         save_routers(_rt)
                     rr_append_history(f"AUTO: {old_ip} -> {new_ip} ({'+'.join(changed)}, {switch_reason})")
+                    if switch_reason == "blocked":
+                        aws_swap_bg(old_ip, "blocked")
                     auto_ip_fail_count["agts"] = 0
                     auto_ip_down_count["agts"] = 0
                     label_entry = next((e for e in pool if e["ip"] == new_ip), {})
@@ -14977,6 +14991,8 @@ async def auto_ip_monitor(app):
                 elif not new_ip and switch_reason:
                     auto_ip_fail_count["agts"] = 0
                     auto_ip_down_count["agts"] = 0
+                    if switch_reason == "blocked":
+                        aws_swap_bg(current_ip, "blocked")
                     try:
                         await app.bot.send_message(
                             ADMIN_ID,
@@ -15619,6 +15635,7 @@ AWS_SWAP_SETTLE_S = 20          # wait after attach before probing the new IP
 AWS_OWN_IP_PREFIX = "rr-ip-"    # static IPs this bot allocates (only these get swept)
 AWS_REASONS = {"blocked": "блокировка", "shaping": "шейпинг", "manual": "вручную"}
 aws_swapping = set()            # (account, region, instance) being swapped right now
+aws_swapping_ips = set()        # every address those swaps touched (old one and candidates)
 
 
 def aws_settings() -> dict:
@@ -15644,6 +15661,8 @@ def _aws_key(link: dict) -> tuple:
 def aws_is_swapping(ip: str) -> bool:
     """True while the instance behind pool IP `ip` is getting a new address.
     Auto IP / shaping must not pick such an IP as a spare."""
+    if ip in aws_swapping_ips:
+        return True
     e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
     return bool(e and e.get("aws") and _aws_key(e["aws"]) in aws_swapping)
 
@@ -15714,6 +15733,8 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
     label = res["label"]
 
     aws_swapping.add(key)
+    touched = {old_ip}
+    aws_swapping_ips.add(old_ip)
     started = time.time()
     try:
         if reason in ("blocked", "shaping"):
@@ -15754,6 +15775,8 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
                     await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
                 continue
             seen.add(cand["ip"])
+            touched.add(cand["ip"])
+            aws_swapping_ips.add(cand["ip"])
 
             if attached:
                 ok, err = await asyncio.to_thread(aws_detach_static_ip, acc, region, attached["name"])
@@ -15804,6 +15827,7 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
         return res
     finally:
         aws_swapping.discard(key)
+        aws_swapping_ips.difference_update(touched)
         _aws_log_add({"ts": int(started), "dur": int(time.time() - started), "label": label,
                       "reason": reason, "old": old_ip, "new": res["new_ip"], "ok": res["ok"],
                       "skipped": res["skipped"], "attempts": res["attempts"],
@@ -15828,6 +15852,8 @@ async def aws_static_sweeper(app):
     """Once a day release static IPs that THIS bot allocated (rr-ip-*) and that
     are attached to nothing — left over after a crash or a restart mid-swap.
     IPs bought by hand (allzadaca etc.) are never touched."""
+    global _aws_app
+    _aws_app = app
     await asyncio.sleep(600)
     while True:
         released = []
@@ -15928,6 +15954,57 @@ async def aws_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aws_back_kb())
 
 
+# --- automatic swaps (Auto IP / Shaping Watch) ---
+AWS_FAIL_COOLDOWN_S = 3 * 3600   # after a failed auto swap leave that server alone this long
+aws_fail_until = {}              # (account, region, instance) -> ts
+_aws_app = None                  # set by aws_static_sweeper at start: lets sync code notify
+
+
+def aws_swap_bg(ip: str, reason: str) -> bool:
+    """Start an automatic swap of pool IP `ip` in the background, if allowed:
+    autoswap on, IP bound to AWS, no swap of that server running, no recent
+    failure. Returns True if a swap was started."""
+    if not aws_settings().get("autoswap"):
+        return False
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e or not e.get("aws"):
+        return False
+    key = _aws_key(e["aws"])
+    if key in aws_swapping or aws_fail_until.get(key, 0) > time.time():
+        return False
+    try:
+        asyncio.get_running_loop().create_task(_aws_swap_and_notify(ip, reason, key))
+    except RuntimeError:
+        return False
+    return True
+
+
+async def _aws_swap_and_notify(ip: str, reason: str, key: tuple):
+    res = await aws_swap_ip(ip, reason)
+    if res["skipped"]:
+        return
+    text = aws_result_text(res)
+    if not res["ok"]:
+        aws_fail_until[key] = time.time() + AWS_FAIL_COOLDOWN_S
+        text += ("\n\nАвтозамена этого сервера приостановлена на 3 ч. "
+                 "Заменить вручную: ☁️ AWS → 🔁 Заменить IP сервера.")
+    if _aws_app is not None:
+        try:
+            await _aws_app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def aws_toggle_autoswap(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = aws_settings()
+    d["autoswap"] = not d.get("autoswap")
+    aws_save_settings(d)
+    if d["autoswap"]:
+        aws_fail_until.clear()
+    await aws_menu(update, context, "🟢 Автозамена AWS включена." if d["autoswap"]
+                   else "🔴 Автозамена AWS выключена.")
+
+
 # --- UI ---
 
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
@@ -15951,8 +16028,14 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
         regions = ", ".join(a.get("regions") or [AWS_DEFAULT_REGION])
         lines.append(f"  • {escape(a.get('note', a['id']))} — <code>{regions}</code> · ключ {_aws_mask(a.get('access_key'))}")
     lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
+    auto_on = aws_settings().get("autoswap")
+    lines.append(f"Автозамена при блоке/шейпинге: <b>{'🟢 ВКЛ' if auto_on else '🔴 ВЫКЛ'}</b>")
+    if aws_swapping:
+        lines.append(f"⏳ Сейчас меняется: {len(aws_swapping)}")
     kb.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="aws_add"),
                InlineKeyboardButton("📋 Аккаунты", callback_data="aws_accs")])
+    kb.append([InlineKeyboardButton("🔴 Выключить автозамену" if auto_on else "🟢 Включить автозамену",
+                                    callback_data="aws_auto_toggle")])
     kb.append([InlineKeyboardButton("🔁 Заменить IP сервера", callback_data="aws_swap"),
                InlineKeyboardButton("📜 Журнал замен", callback_data="aws_log")])
     bl_total = sum(len(v) for v in _bl_load().values())
@@ -17086,7 +17169,18 @@ async def _shp_probe(cn: str):
 
 
 async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
-    """Move a group to a spare IP that answers. Returns the new IP or ''."""
+    """Move a group to a spare IP that answers. Returns the new IP or ''.
+    Then the shaped address gets a new IP on its AWS server — started only
+    after the group file is written, so the two never edit it at once.
+    No spare found: the group stays and follows the new address in place."""
+    shaped = load_ip_groups().get(gid, {}).get("ip", "")
+    new_ip = await _shp_swap_group_move(gid, reason_note)
+    if shaped:
+        aws_swap_bg(shaped, "shaping")
+    return new_ip
+
+
+async def _shp_swap_group_move(gid: str, reason_note: str = "") -> str:
     pool = load_ip_pool()
     groups = load_ip_groups()
     g = groups.get(gid)
