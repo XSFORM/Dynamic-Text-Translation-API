@@ -10254,11 +10254,18 @@ async def ssh_isp_auto_detect(update: Update, context: ContextTypes.DEFAULT_TYPE
     changes = []  # (cn, old_isp, new_isp)
     unchanged = []
     unknown_front = []
+    ipg = load_ip_groups()
     for cn, front_ip in client_fronts.items():
         if cn not in routers:
             continue
+        # A router in an IP group sits on the group's front, whose tag says
+        # nothing about the router's provider ("Для групп", shared...).
+        # Guessing from it would overwrite АГТС/Телеком with a pool tag.
+        if ip_group_of(cn, ipg):
+            unchanged.append(cn)
+            continue
         isp = front_isp_map.get(front_ip)
-        if not isp or isp == "all":
+        if isp not in ISP_LIST:
             unknown_front.append((cn, front_ip))
             continue
         old_isp = routers[cn].get("isp", "")
