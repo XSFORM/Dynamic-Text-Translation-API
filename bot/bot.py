@@ -7154,6 +7154,7 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ip_scan_off.txt": RR_IP_SCAN_FLAG,
         "port_scan_off.txt": RR_PORT_SCAN_FLAG,
         "aws_accounts.json": AWS_ACCOUNTS_FILE,
+        "aws_blacklist.json": AWS_BL_FILE,
     }
 
     tmp_path = None
@@ -7880,6 +7881,10 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aws_add_receive(update, context); return
     if context.user_data.get('await_aws_regions'):
         await aws_account_regions_receive(update, context); return
+    if context.user_data.get('await_aws_bl_add'):
+        await aws_bl_add_receive(update, context); return
+    if context.user_data.get('await_aws_bl_del'):
+        await aws_bl_del_receive(update, context); return
     # Reverse tunnel text inputs
     if context.user_data.get('await_rt_ip'):
         await rtunnel_set_ip_handler(update, context); return
@@ -9407,6 +9412,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_account_delete(update, context, data[len('aws_acc_delyes:'):], True)
     elif data.startswith('aws_acc_del:'):
         await aws_account_delete(update, context, data[len('aws_acc_del:'):], False)
+    elif data == 'aws_bl':
+        await aws_bl_menu(update, context)
+    elif data.startswith('aws_bl_sec:'):
+        await aws_bl_section(update, context, data[len('aws_bl_sec:'):])
+    elif data.startswith('aws_bl_add:'):
+        await aws_bl_add_start(update, context, data[len('aws_bl_add:'):])
+    elif data.startswith('aws_bl_del:'):
+        await aws_bl_del_start(update, context, data[len('aws_bl_del:'):])
+    elif data.startswith('aws_bl_clryes:'):
+        await aws_bl_clear(update, context, data[len('aws_bl_clryes:'):], True)
+    elif data.startswith('aws_bl_clr:'):
+        await aws_bl_clear(update, context, data[len('aws_bl_clr:'):], False)
     elif data == 'aip_replace':
         await auto_ip_replace_menu(update, context)
     elif data.startswith('aip_rep:'):
@@ -13006,6 +13023,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "ip_scan_off.txt": RR_IP_SCAN_FLAG,
                 "port_scan_off.txt": RR_PORT_SCAN_FLAG,
                 "aws_accounts.json": AWS_ACCOUNTS_FILE,
+                "aws_blacklist.json": AWS_BL_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
@@ -15308,6 +15326,248 @@ def aws_apply_sync(instances: list) -> dict:
     return rep
 
 
+# --- AWS IP blacklist ---
+# Three sections: "blocked" and "shaping" hold single IPs (the bot adds them
+# itself when it drops an IP), "subnets" holds CIDRs typed by hand. When AWS
+# hands out a new static IP, bl_hit() decides whether it is thrown back.
+AWS_BL_FILE = "/root/monitor_bot/aws_blacklist.json"
+AWS_BL_SECTIONS = {
+    "blocked": "🔴 Блокнутые",
+    "shaping": "🐌 Шейпинг",
+    "subnets": "🌐 Подсети",
+}
+
+
+def _bl_load() -> dict:
+    try:
+        with open(AWS_BL_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    for sec in AWS_BL_SECTIONS:
+        if not isinstance(d.get(sec), list):
+            d[sec] = []
+    return d
+
+
+def _bl_save(d: dict):
+    atomic_write(AWS_BL_FILE, json.dumps(d, ensure_ascii=False, indent=1))
+
+
+def _bl_norm_ip(text: str):
+    """'1.2.3.4' or '1.2.3.4/32' -> '1.2.3.4'; anything else -> None."""
+    import ipaddress
+    t = (text or "").strip()
+    try:
+        net = ipaddress.ip_network(t, strict=False)
+    except ValueError:
+        return None
+    if net.num_addresses != 1:
+        return None
+    return str(net.network_address)
+
+
+def _bl_norm_cidr(text: str):
+    """'18.184.0.0/16' -> same; '1.2.3.5/16' -> '1.2.0.0/16'; '1.2.3.4' -> '1.2.3.4/32'."""
+    import ipaddress
+    try:
+        return str(ipaddress.ip_network((text or "").strip(), strict=False))
+    except ValueError:
+        return None
+
+
+def bl_add(value: str, section: str, note: str = "") -> bool:
+    """Add one IP (blocked/shaping) or CIDR (subnets). False if invalid or
+    already in that section."""
+    if section not in AWS_BL_SECTIONS:
+        return False
+    d = _bl_load()
+    if section == "subnets":
+        cidr = _bl_norm_cidr(value)
+        if not cidr or cidr in d["subnets"]:
+            return False
+        d["subnets"].append(cidr)
+    else:
+        ip = _bl_norm_ip(value)
+        if not ip or any(x.get("ip") == ip for x in d[section]):
+            return False
+        d[section].append({"ip": ip, "ts": int(time.time()), "note": note})
+    _bl_save(d)
+    return True
+
+
+def bl_hit(ip: str):
+    """Why `ip` must not be used: a short reason string, or None if clean."""
+    import ipaddress
+    norm = _bl_norm_ip(ip)
+    if not norm:
+        return None
+    d = _bl_load()
+    for sec in ("blocked", "shaping"):
+        if any(x.get("ip") == norm for x in d[sec]):
+            return AWS_BL_SECTIONS[sec]
+    addr = ipaddress.ip_address(norm)
+    for cidr in d["subnets"]:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if addr.version == net.version and addr in net:
+            return f"подсеть {cidr}"
+    return None
+
+
+def _bl_items(d: dict, section: str) -> list:
+    """Display strings, in stored order (index i+1 = number shown to the user)."""
+    if section == "subnets":
+        return list(d["subnets"])
+    out = []
+    for x in d[section]:
+        when = datetime.fromtimestamp(x.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M") if x.get("ts") else ""
+        extra = " · ".join(v for v in (x.get("note", ""), when) if v)
+        out.append(f"{x.get('ip', '?')}" + (f" ({extra})" if extra else ""))
+    return out
+
+
+def bl_remove_indices(section: str, indices: list) -> int:
+    """Remove entries by 1-based number. Returns how many were removed."""
+    d = _bl_load()
+    keep = set(range(1, len(d[section]) + 1)) - set(indices)
+    before = len(d[section])
+    d[section] = [x for i, x in enumerate(d[section], 1) if i in keep]
+    _bl_save(d)
+    return before - len(d[section])
+
+
+def bl_clear(section: str):
+    d = _bl_load()
+    d[section] = []
+    _bl_save(d)
+
+
+async def aws_bl_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    q = update.callback_query
+    d = _bl_load()
+    lines = ["🚫 <b>Чёрный список IP (AWS)</b>",
+             "IP из этого списка бот не поставит на сервер при замене — сразу освободит и закажет следующий.",
+             ""]
+    for sec, title in AWS_BL_SECTIONS.items():
+        lines.append(f"{title}: <b>{len(d[sec])}</b>")
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton(f"{title} ({len(d[sec])})", callback_data=f"aws_bl_sec:{sec}")]
+          for sec, title in AWS_BL_SECTIONS.items()]
+    kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_bl_section(update: Update, context: ContextTypes.DEFAULT_TYPE, section: str, note: str = ""):
+    q = update.callback_query
+    if section not in AWS_BL_SECTIONS:
+        await aws_bl_menu(update, context)
+        return
+    items = _bl_items(_bl_load(), section)
+    lines = [f"<b>{AWS_BL_SECTIONS[section]}</b> — {len(items)}", ""]
+    if items:
+        shown = items[-100:]
+        first = len(items) - len(shown) + 1
+        if first > 1:
+            lines.append(f"… ещё {first - 1} старых выше")
+        lines += [f"{first + i}. <code>{escape(s)}</code>" for i, s in enumerate(shown)]
+    else:
+        lines.append("Пусто.")
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("➕ Добавить", callback_data=f"aws_bl_add:{section}"),
+           InlineKeyboardButton("➖ Удалить", callback_data=f"aws_bl_del:{section}")],
+          [InlineKeyboardButton("🧹 Очистить раздел", callback_data=f"aws_bl_clr:{section}")],
+          [InlineKeyboardButton("◀️ Чёрный список", callback_data="aws_bl")]]
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_bl_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE, section: str):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_aws_bl_add'] = section
+    hint = ("подсети через пробел или с новой строки, например:\n<code>18.184.0.0/16 3.120.0.0/14</code>"
+            if section == "subnets" else
+            "IP через пробел или с новой строки, например:\n<code>3.79.160.218 18.159.62.12</code>")
+    await safe_edit_text(q, context, f"➕ <b>{AWS_BL_SECTIONS[section]}</b>\n\nПришлите {hint}",
+                         parse_mode="HTML",
+                         reply_markup=_aws_back_kb(f"aws_bl_sec:{section}", "❌ Отмена"))
+
+
+async def aws_bl_add_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    section = context.user_data.pop('await_aws_bl_add', None)
+    parts = [p for p in re.split(r"[\s,;]+", (update.message.text or "").strip()) if p]
+    added, dup, bad = [], [], []
+    for p in parts:
+        norm = _bl_norm_cidr(p) if section == "subnets" else _bl_norm_ip(p)
+        if not norm:
+            bad.append(p)
+        elif bl_add(norm, section, "вручную"):
+            added.append(norm)
+        else:
+            dup.append(norm)
+    lines = []
+    if added:
+        lines.append(f"✅ Добавлено: {len(added)}")
+    if dup:
+        lines.append(f"↩️ Уже были: {', '.join(dup)}")
+    if bad:
+        what = "подсеть" if section == "subnets" else "один IP"
+        lines.append(f"⚠️ Не распознано (ожидался {what}): {', '.join(bad)}")
+    await update.message.reply_text("\n".join(lines) or "Ничего не добавлено.",
+                                    reply_markup=_aws_back_kb(f"aws_bl_sec:{section}", "◀️ К разделу"))
+
+
+async def aws_bl_del_start(update: Update, context: ContextTypes.DEFAULT_TYPE, section: str):
+    q = update.callback_query
+    n = len(_bl_load()[section])
+    if not n:
+        await aws_bl_section(update, context, section, "Раздел пуст.")
+        return
+    _clear_awaits(context)
+    context.user_data['await_aws_bl_del'] = section
+    await safe_edit_text(q, context,
+        f"➖ <b>{AWS_BL_SECTIONS[section]}</b>\n\nПришлите номера для удаления: "
+        f"<code>3</code>, <code>1 4 7</code>, <code>2-5</code>",
+        parse_mode="HTML", reply_markup=_aws_back_kb(f"aws_bl_sec:{section}", "❌ Отмена"))
+
+
+async def aws_bl_del_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    section = context.user_data.pop('await_aws_bl_del', None)
+    n = len(_bl_load()[section])
+    idx, errors = parse_bulk_selection(update.message.text or "", n)
+    if errors or not idx:
+        context.user_data['await_aws_bl_del'] = section
+        await update.message.reply_text("⚠️ " + "; ".join(errors or ["Нет номеров."]) + "\nЕщё раз:",
+                                        reply_markup=_aws_back_kb(f"aws_bl_sec:{section}", "❌ Отмена"))
+        return
+    removed = bl_remove_indices(section, idx)
+    await update.message.reply_text(f"🗑 Удалено: {removed}",
+                                    reply_markup=_aws_back_kb(f"aws_bl_sec:{section}", "◀️ К разделу"))
+
+
+async def aws_bl_clear(update: Update, context: ContextTypes.DEFAULT_TYPE, section: str, confirmed: bool):
+    q = update.callback_query
+    if not confirmed:
+        n = len(_bl_load()[section])
+        await safe_edit_text(q, context,
+            f"🧹 Очистить <b>{AWS_BL_SECTIONS[section]}</b> ({n} шт.)?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Да, очистить", callback_data=f"aws_bl_clryes:{section}")],
+                [InlineKeyboardButton("◀️ Нет", callback_data=f"aws_bl_sec:{section}")]]))
+        return
+    bl_clear(section)
+    await aws_bl_section(update, context, section, "🧹 Раздел очищен.")
+
+
 # --- UI ---
 
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
@@ -15333,7 +15593,9 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
     kb.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="aws_add"),
                InlineKeyboardButton("📋 Аккаунты", callback_data="aws_accs")])
-    kb.append([InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync")])
+    bl_total = sum(len(v) for v in _bl_load().values())
+    kb.append([InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync"),
+               InlineKeyboardButton(f"🚫 Чёрный список ({bl_total})", callback_data="aws_bl")])
     kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
