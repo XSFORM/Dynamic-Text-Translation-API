@@ -7153,6 +7153,7 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "history.log": RR_HISTORY_FILE,
         "ip_scan_off.txt": RR_IP_SCAN_FLAG,
         "port_scan_off.txt": RR_PORT_SCAN_FLAG,
+        "aws_accounts.json": AWS_ACCOUNTS_FILE,
     }
 
     tmp_path = None
@@ -7509,7 +7510,8 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
             if entry["ip"] in g_ips:
                 isp_markers.append(f"👥 {escape(g_ips[entry['ip']])}")
             marker = " " + "".join(isp_markers) if isp_markers else ""
-            line = f"{i}. <code>{entry['ip']}</code> ({label}){marker}"
+            cloud = " ☁️" if entry.get("aws") else ""
+            line = f"{i}. <code>{entry['ip']}</code> ({label}){cloud}{marker}"
             groups.setdefault(isp_tag, []).append(line)
         if groups.get("agts"):
             lines.append("━━━ 🏢 <b>АГТС</b> ━━━")
@@ -7532,7 +7534,8 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
             isp_tag = entry.get("isp", "all")
             isp_label = ISP_NAMES.get(isp_tag, isp_tag)
             label = entry.get("label", "")
-            lines.append(f"{i}. <code>{entry['ip']}</code> ({label}) [{isp_label}]{marker}")
+            cloud = " ☁️" if entry.get("aws") else ""
+            lines.append(f"{i}. <code>{entry['ip']}</code> ({label}){cloud} [{isp_label}]{marker}")
     return lines
 
 
@@ -7584,7 +7587,8 @@ def _auto_ip_text_and_kb() -> tuple:
         ])
         kb.append([InlineKeyboardButton("🏢📡 Сменить оба (общий IP)", callback_data='aip_switch_both')])
         kb.append([InlineKeyboardButton("🏷 Тег ISP", callback_data='aip_set_isp')])
-    kb.append([InlineKeyboardButton("👥 Группы IP", callback_data='ipg_menu')])
+    kb.append([InlineKeyboardButton("👥 Группы IP", callback_data='ipg_menu'),
+               InlineKeyboardButton("☁️ AWS", callback_data='aws_menu')])
     kb.append([InlineKeyboardButton("\U0001f3e0 Меню", callback_data='home')])
     return "\n".join(lines), kb
 
@@ -7871,6 +7875,11 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await auto_ip_add_handler(update, context); return
     if context.user_data.get('await_aip_replace'):
         await auto_ip_replace_receive(update, context); return
+    # AWS accounts
+    if context.user_data.get('await_aws_add'):
+        await aws_add_receive(update, context); return
+    if context.user_data.get('await_aws_regions'):
+        await aws_account_regions_receive(update, context); return
     # Reverse tunnel text inputs
     if context.user_data.get('await_rt_ip'):
         await rtunnel_set_ip_handler(update, context); return
@@ -9375,6 +9384,29 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_ping_all(update, context)
     elif data == 'aip_compare':
         await auto_ip_compare(update, context)
+    # --- AWS Lightsail ---
+    elif data == 'aws_menu':
+        await aws_menu(update, context)
+    elif data == 'aws_install':
+        await aws_install(update, context)
+    elif data == 'aws_add':
+        await aws_add_start(update, context)
+    elif data == 'aws_accs':
+        await aws_accounts_menu(update, context)
+    elif data == 'aws_sync':
+        await aws_sync_handler(update, context)
+    elif data.startswith('aws_acc:'):
+        await aws_account_view(update, context, data[len('aws_acc:'):])
+    elif data.startswith('aws_acc_check:'):
+        await aws_account_check(update, context, data[len('aws_acc_check:'):])
+    elif data.startswith('aws_acc_reg:'):
+        await aws_account_regions_start(update, context, data[len('aws_acc_reg:'):])
+    elif data.startswith('aws_acc_rekey:'):
+        await aws_add_start(update, context, data[len('aws_acc_rekey:'):])
+    elif data.startswith('aws_acc_delyes:'):
+        await aws_account_delete(update, context, data[len('aws_acc_delyes:'):], True)
+    elif data.startswith('aws_acc_del:'):
+        await aws_account_delete(update, context, data[len('aws_acc_del:'):], False)
     elif data == 'aip_replace':
         await auto_ip_replace_menu(update, context)
     elif data.startswith('aip_rep:'):
@@ -12973,12 +13005,15 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "history.log": RR_HISTORY_FILE,
                 "ip_scan_off.txt": RR_IP_SCAN_FLAG,
                 "port_scan_off.txt": RR_PORT_SCAN_FLAG,
+                "aws_accounts.json": AWS_ACCOUNTS_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
                 if os.path.exists(src):
                     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                     shutil.copy2(src, dest_path)
+                    if arcname == "aws_accounts.json":
+                        os.chmod(dest_path, 0o600)   # holds AWS secret keys
                     restored.append(arcname)
 
             # Regenerate checksums/signatures for restored files
@@ -15046,6 +15081,527 @@ async def domain_monitor(app):
         except Exception as e:
             print(f"[domain_mon] Error: {e}")
             await asyncio.sleep(60)
+
+# =====================================================================
+#  AWS LIGHTSAIL — accounts, API wrappers, pool sync
+# =====================================================================
+# Fronts on AWS Lightsail can get a fresh IP on the SAME instance: the
+# static IP is detached, a new one attached, the old one released. Disk,
+# root password and GOST rules stay. Accounts (keys) are added from the
+# bot and kept in AWS_ACCOUNTS_FILE (0600, never logged, never shown in
+# full). boto3 is imported lazily: git pull does not install packages, so
+# a missing boto3 must not stop the bot — the AWS menu offers to install it.
+AWS_ACCOUNTS_FILE = "/root/monitor_bot/aws_accounts.json"
+AWS_DEFAULT_REGION = "eu-central-1"
+_AWS_ACCESS_RE = re.compile(r"^(AKIA|ASIA)[A-Z0-9]{16}$")
+_AWS_REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
+
+
+def _aws_boto3():
+    """boto3 module or None if it is not installed."""
+    try:
+        import boto3  # noqa: F401
+        return boto3
+    except Exception:
+        return None
+
+
+def load_aws_accounts() -> list:
+    """[{"id", "note", "access_key", "secret_key", "regions": [...], "added"}]"""
+    try:
+        with open(AWS_ACCOUNTS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_aws_accounts(accounts: list):
+    atomic_write(AWS_ACCOUNTS_FILE, json.dumps(accounts, ensure_ascii=False, indent=1), mode=0o600)
+
+
+def aws_account(acc_id: str):
+    return next((a for a in load_aws_accounts() if a.get("id") == acc_id), None)
+
+
+def _aws_mask(key: str) -> str:
+    key = key or ""
+    return f"…{key[-4:]}" if len(key) > 4 else "…"
+
+
+def _aws_err(e) -> str:
+    """Short readable error from a boto3/botocore exception. Never contains keys."""
+    resp = getattr(e, "response", None)
+    if isinstance(resp, dict):
+        err = resp.get("Error") or {}
+        code, msg = err.get("Code", ""), err.get("Message", "")
+        if code or msg:
+            return f"[{code}] {msg}".strip()
+    return f"{type(e).__name__}: {e}"[:300]
+
+
+def _ls_client(acc: dict, region: str):
+    boto3 = _aws_boto3()
+    if boto3 is None:
+        raise RuntimeError("boto3 не установлен")
+    return boto3.client(
+        "lightsail", region_name=region,
+        aws_access_key_id=acc["access_key"],
+        aws_secret_access_key=acc["secret_key"],
+    )
+
+
+def _ls_paged(fn, key: str) -> list:
+    """Collect all pages of a Lightsail get_* call (pageToken based)."""
+    out, token = [], None
+    while True:
+        resp = fn(pageToken=token) if token else fn()
+        out.extend(resp.get(key, []))
+        token = resp.get("nextPageToken")
+        if not token:
+            return out
+
+
+def aws_list_instances(acc: dict, region: str) -> list:
+    """[{"instance", "ip", "state", "static_ip_name"}] for one account/region.
+    Raises on API error (caller reports it)."""
+    c = _ls_client(acc, region)
+    statics = _ls_paged(c.get_static_ips, "staticIps")
+    by_inst = {s.get("attachedTo"): s.get("name") for s in statics if s.get("isAttached")}
+    out = []
+    for inst in _ls_paged(c.get_instances, "instances"):
+        name = inst.get("name", "")
+        out.append({
+            "instance": name,
+            "ip": inst.get("publicIpAddress", "") or "",
+            "state": (inst.get("state") or {}).get("name", ""),
+            "static_ip_name": by_inst.get(name),
+        })
+    return out
+
+
+def aws_check_account(acc: dict) -> tuple:
+    """(ok, text). Lists instances in every region of the account — proves the
+    keys work AND have Lightsail rights."""
+    try:
+        total = 0
+        for region in acc.get("regions") or [AWS_DEFAULT_REGION]:
+            total += len(aws_list_instances(acc, region))
+        return True, f"серверов: {total}"
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+# --- static IP operations (used by the swap engine, stage 4) ---
+
+def aws_allocate_static_ip(acc: dict, region: str, name: str) -> tuple:
+    """(ok, ip | error)."""
+    try:
+        c = _ls_client(acc, region)
+        c.allocate_static_ip(staticIpName=name)
+        ip = c.get_static_ip(staticIpName=name)["staticIp"].get("ipAddress", "")
+        return True, ip
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_list_static_ips(acc: dict, region: str) -> tuple:
+    """(ok, [{"name", "ip", "attached_to"}] | error)."""
+    try:
+        c = _ls_client(acc, region)
+        return True, [{"name": s.get("name", ""), "ip": s.get("ipAddress", ""),
+                       "attached_to": s.get("attachedTo") if s.get("isAttached") else None}
+                      for s in _ls_paged(c.get_static_ips, "staticIps")]
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_attach_static_ip(acc: dict, region: str, name: str, instance: str) -> tuple:
+    try:
+        _ls_client(acc, region).attach_static_ip(staticIpName=name, instanceName=instance)
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_detach_static_ip(acc: dict, region: str, name: str) -> tuple:
+    try:
+        _ls_client(acc, region).detach_static_ip(staticIpName=name)
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_release_static_ip(acc: dict, region: str, name: str) -> tuple:
+    try:
+        _ls_client(acc, region).release_static_ip(staticIpName=name)
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+# --- pool ↔ AWS sync ---
+
+def aws_fetch_all() -> tuple:
+    """Blocking: ask AWS for every account/region.
+    Returns (instances, errors):
+      instances = [{"account", "region", "instance", "ip", "state", "static_ip_name"}]
+      errors    = [(account_note, region, text)]"""
+    instances, errors = [], []
+    for acc in load_aws_accounts():
+        for region in acc.get("regions") or [AWS_DEFAULT_REGION]:
+            try:
+                for it in aws_list_instances(acc, region):
+                    instances.append({"account": acc["id"], "region": region, **it})
+            except Exception as e:
+                errors.append((acc.get("note") or acc["id"], region, _aws_err(e)))
+    return instances, errors
+
+
+def aws_apply_sync(instances: list) -> dict:
+    """Bind pool entries to Lightsail instances and follow IPs changed outside
+    the bot. The binding key is account+region+instance, never IP or label.
+
+    Pass 1: an entry already bound whose instance now shows another IP
+            (changed by hand, e.g. in allzadaca) -> pool_replace_ip.
+    Pass 2: bind every pool entry whose IP is the public IP of an instance;
+            refresh static_ip_name on bound entries.
+    Returns a report dict."""
+    rep = {"moved": [], "linked": [], "missing": [], "unpooled": []}
+    by_key = {(i["account"], i["region"], i["instance"]): i for i in instances}
+
+    for e in load_ip_pool():
+        a = e.get("aws")
+        if not a:
+            continue
+        it = by_key.get((a.get("account"), a.get("region"), a.get("instance")))
+        if it is None:
+            rep["missing"].append((e["ip"], e.get("label", ""), a.get("instance", "")))
+            continue
+        if it["ip"] and it["ip"] != e["ip"]:
+            pool_ips = {x["ip"] for x in load_ip_pool()}
+            if it["ip"] not in pool_ips:
+                pool_replace_ip(e["ip"], it["ip"], "(сверка AWS)")
+                rep["moved"].append((e["ip"], it["ip"], e.get("label", "")))
+
+    pool = load_ip_pool()
+    by_ip = {i["ip"]: i for i in instances if i["ip"]}
+    changed = False
+    for e in pool:
+        it = by_ip.get(e["ip"])
+        if not it:
+            continue
+        link = {"account": it["account"], "region": it["region"],
+                "instance": it["instance"], "static_ip_name": it["static_ip_name"]}
+        if e.get("aws") != link:
+            if not e.get("aws"):
+                rep["linked"].append((e["ip"], e.get("label", "")))
+            e["aws"] = link
+            changed = True
+    if changed:
+        save_ip_pool(pool)
+
+    pool_ips = {e["ip"] for e in load_ip_pool()}
+    for it in instances:
+        if it["ip"] and it["ip"] not in pool_ips:
+            rep["unpooled"].append((it["ip"], it["instance"], it["account"]))
+    return rep
+
+
+# --- UI ---
+
+def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=cb)]])
+
+
+async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    q = update.callback_query
+    accounts = load_aws_accounts()
+    pool = load_ip_pool()
+    linked = sum(1 for e in pool if e.get("aws"))
+    lines = ["☁️ <b>AWS Lightsail</b>", ""]
+    if note:
+        lines += [note, ""]
+    kb = []
+    if _aws_boto3() is None:
+        lines.append("⚠️ Библиотека <b>boto3</b> не установлена — без неё бот не может работать с AWS.")
+        kb.append([InlineKeyboardButton("📦 Установить boto3", callback_data="aws_install")])
+    lines.append(f"Аккаунтов: <b>{len(accounts)}</b>")
+    for a in accounts:
+        regions = ", ".join(a.get("regions") or [AWS_DEFAULT_REGION])
+        lines.append(f"  • {escape(a.get('note', a['id']))} — <code>{regions}</code> · ключ {_aws_mask(a.get('access_key'))}")
+    lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
+    kb.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="aws_add"),
+               InlineKeyboardButton("📋 Аккаунты", callback_data="aws_accs")])
+    kb.append([InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync")])
+    kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_install(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await safe_edit_text(q, context, "📦 Устанавливаю boto3, это займёт до минуты...")
+    import sys as _sys
+    try:
+        r = await asyncio.to_thread(
+            subprocess.run,
+            [_sys.executable, "-m", "pip", "install", "--break-system-packages", "boto3"],
+            capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or r.stderr or "").strip().splitlines()[-3:]
+        ok = r.returncode == 0
+    except Exception as e:
+        ok, tail = False, [str(e)]
+    import importlib as _importlib
+    _importlib.invalidate_caches()   # let the fresh install be importable now
+    note = ("✅ boto3 установлен." if ok and _aws_boto3() is not None
+            else "🔴 Не удалось установить boto3:\n<pre>" + escape("\n".join(tail)) + "</pre>")
+    await aws_menu(update, context, note)
+
+
+async def aws_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str = ""):
+    """New account (acc_id="") or new keys for an existing one."""
+    q = update.callback_query
+    _clear_awaits(context)
+    if acc_id:
+        acc = aws_account(acc_id)
+        if not acc:
+            await aws_menu(update, context, "Аккаунт не найден.")
+            return
+        context.user_data['await_aws_add'] = {"step": "access", "id": acc_id, "note": acc.get("note", "")}
+        text = (f"🔑 Новые ключи для <b>{escape(acc.get('note', acc_id))}</b>\n\n"
+                f"Пришлите <b>Access Key ID</b> (начинается с AKIA):")
+    else:
+        context.user_data['await_aws_add'] = {"step": "note"}
+        text = ("➕ <b>Новый аккаунт AWS</b>\n\n"
+                "Шаг 1/3. Пришлите название (заметку), например: <code>Hajjah</code>")
+    await safe_edit_text(q, context, text, parse_mode="HTML",
+                         reply_markup=_aws_back_kb("aws_menu", "❌ Отмена"))
+
+
+async def aws_add_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = context.user_data.get('await_aws_add') or {}
+    text = (update.message.text or "").strip()
+    step = st.get("step")
+    cancel_kb = _aws_back_kb("aws_menu", "❌ Отмена")
+
+    if step == "note":
+        if not text or len(text) > 40:
+            await update.message.reply_text("Название 1–40 символов. Ещё раз:", reply_markup=cancel_kb)
+            return
+        st.update(step="access", note=text)
+        context.user_data['await_aws_add'] = st
+        await update.message.reply_text("Шаг 2/3. Пришлите <b>Access Key ID</b> (начинается с AKIA):",
+                                        parse_mode="HTML", reply_markup=cancel_kb)
+        return
+
+    # keys: remove the user's message from the chat at once
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if step == "access":
+        if not _AWS_ACCESS_RE.match(text):
+            await update.message.reply_text(
+                "Это не похоже на Access Key ID (AKIA + 16 символов). Сообщение удалено. Ещё раз:",
+                reply_markup=cancel_kb)
+            return
+        st.update(step="secret", access_key=text)
+        context.user_data['await_aws_add'] = st
+        await update.message.reply_text(
+            f"Ключ {_aws_mask(text)} принят, сообщение удалено.\n"
+            f"Шаг 3/3. Пришлите <b>Secret Access Key</b>:",
+            parse_mode="HTML", reply_markup=cancel_kb)
+        return
+
+    if step == "secret":
+        if len(text) != 40 or " " in text:
+            await update.message.reply_text(
+                "Secret Access Key — 40 символов без пробелов. Сообщение удалено. Ещё раз:",
+                reply_markup=cancel_kb)
+            return
+        context.user_data.pop('await_aws_add', None)
+        accounts = load_aws_accounts()
+        old = next((a for a in accounts if a.get("id") == st.get("id")), None)
+        acc = {
+            "id": st.get("id") or uuid_hex6(),
+            "note": st.get("note", ""),
+            "access_key": st["access_key"],
+            "secret_key": text,
+            "regions": (old or {}).get("regions") or [AWS_DEFAULT_REGION],
+            "added": (old or {}).get("added") or datetime.now(TM_TZ).strftime("%Y-%m-%d %H:%M"),
+        }
+        msg = await update.message.reply_text("Сообщение удалено. 🔍 Проверяю ключи в AWS...")
+        ok, info = await asyncio.to_thread(aws_check_account, acc)
+        if not ok:
+            await msg.edit_text(
+                f"🔴 Ключи не работают, аккаунт НЕ сохранён:\n<code>{escape(info)}</code>",
+                parse_mode="HTML", reply_markup=_aws_back_kb())
+            return
+        if old:
+            accounts[accounts.index(old)] = acc
+        else:
+            accounts.append(acc)
+        save_aws_accounts(accounts)
+        await msg.edit_text(
+            f"✅ Аккаунт <b>{escape(acc['note'])}</b> {'обновлён' if old else 'добавлен'} "
+            f"(ключ {_aws_mask(acc['access_key'])}, {info}).\n\n"
+            f"Нажмите «🔄 Сверить с AWS», чтобы привязать его серверы к пулу.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync")],
+                [InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")]]))
+        return
+
+    context.user_data.pop('await_aws_add', None)
+
+
+def uuid_hex6() -> str:
+    used = {a.get("id") for a in load_aws_accounts()}
+    while True:
+        v = os.urandom(3).hex()
+        if v not in used:
+            return v
+
+
+async def aws_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    accounts = load_aws_accounts()
+    kb = [[InlineKeyboardButton(f"☁️ {a.get('note', a['id'])}", callback_data=f"aws_acc:{a['id']}")]
+          for a in accounts]
+    kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
+    text = "📋 <b>Аккаунты AWS</b>" if accounts else "Аккаунтов пока нет."
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_account_view(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str, note: str = ""):
+    q = update.callback_query
+    acc = aws_account(acc_id)
+    if not acc:
+        await aws_accounts_menu(update, context)
+        return
+    servers = [e for e in load_ip_pool() if (e.get("aws") or {}).get("account") == acc_id]
+    lines = [f"☁️ <b>{escape(acc.get('note', acc_id))}</b>",
+             f"Ключ: {_aws_mask(acc.get('access_key'))}",
+             f"Регионы: <code>{', '.join(acc.get('regions') or [AWS_DEFAULT_REGION])}</code>",
+             f"Добавлен: {acc.get('added', '?')}",
+             "", f"Серверов в пуле: {len(servers)}"]
+    for e in servers:
+        lines.append(f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))}) — {escape(e['aws'].get('instance', ''))}")
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("🔍 Проверить", callback_data=f"aws_acc_check:{acc_id}"),
+           InlineKeyboardButton("🌍 Регионы", callback_data=f"aws_acc_reg:{acc_id}")],
+          [InlineKeyboardButton("🔑 Заменить ключи", callback_data=f"aws_acc_rekey:{acc_id}"),
+           InlineKeyboardButton("🗑 Удалить", callback_data=f"aws_acc_del:{acc_id}")],
+          [InlineKeyboardButton("◀️ Аккаунты", callback_data="aws_accs")]]
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_account_check(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str):
+    acc = aws_account(acc_id)
+    if not acc:
+        await aws_accounts_menu(update, context)
+        return
+    ok, info = await asyncio.to_thread(aws_check_account, acc)
+    note = f"✅ Ключи работают, {info}." if ok else f"🔴 Ошибка: <code>{escape(info)}</code>"
+    await aws_account_view(update, context, acc_id, note)
+
+
+async def aws_account_regions_start(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str):
+    q = update.callback_query
+    acc = aws_account(acc_id)
+    if not acc:
+        await aws_accounts_menu(update, context)
+        return
+    _clear_awaits(context)
+    context.user_data['await_aws_regions'] = acc_id
+    await safe_edit_text(q, context,
+        f"🌍 Регионы для <b>{escape(acc.get('note', acc_id))}</b>\n"
+        f"Сейчас: <code>{', '.join(acc.get('regions') or [AWS_DEFAULT_REGION])}</code>\n\n"
+        f"Пришлите регионы через пробел, например:\n<code>eu-central-1 eu-west-2</code>",
+        parse_mode="HTML", reply_markup=_aws_back_kb(f"aws_acc:{acc_id}", "❌ Отмена"))
+
+
+async def aws_account_regions_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    acc_id = context.user_data.pop('await_aws_regions', None)
+    regions = [r for r in re.split(r"[\s,]+", (update.message.text or "").strip().lower()) if r]
+    bad = [r for r in regions if not _AWS_REGION_RE.match(r)]
+    if not regions or bad:
+        context.user_data['await_aws_regions'] = acc_id
+        await update.message.reply_text(f"Неверный регион: {', '.join(bad) or '—'}. Ещё раз:",
+                                        reply_markup=_aws_back_kb(f"aws_acc:{acc_id}", "❌ Отмена"))
+        return
+    accounts = load_aws_accounts()
+    for a in accounts:
+        if a.get("id") == acc_id:
+            a["regions"] = list(dict.fromkeys(regions))
+    save_aws_accounts(accounts)
+    await update.message.reply_text(f"✅ Регионы сохранены: {', '.join(regions)}",
+                                    reply_markup=_aws_back_kb(f"aws_acc:{acc_id}", "◀️ Аккаунт"))
+
+
+async def aws_account_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str, confirmed: bool):
+    q = update.callback_query
+    acc = aws_account(acc_id)
+    if not acc:
+        await aws_accounts_menu(update, context)
+        return
+    if not confirmed:
+        await safe_edit_text(q, context,
+            f"🗑 Удалить аккаунт <b>{escape(acc.get('note', acc_id))}</b> из бота?\n\n"
+            f"В AWS ничего не удаляется — серверы и IP остаются. Бот просто перестанет "
+            f"менять IP этого аккаунта, привязка серверов в пуле снимается.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Да, удалить", callback_data=f"aws_acc_delyes:{acc_id}")],
+                [InlineKeyboardButton("◀️ Нет", callback_data=f"aws_acc:{acc_id}")]]))
+        return
+    save_aws_accounts([a for a in load_aws_accounts() if a.get("id") != acc_id])
+    pool = load_ip_pool()
+    for e in pool:
+        if (e.get("aws") or {}).get("account") == acc_id:
+            e.pop("aws", None)
+    save_ip_pool(pool)
+    await aws_menu(update, context, f"🗑 Аккаунт {escape(acc.get('note', acc_id))} удалён из бота.")
+
+
+async def aws_sync_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if _aws_boto3() is None:
+        await aws_menu(update, context, "⚠️ Сначала установите boto3.")
+        return
+    if not load_aws_accounts():
+        await aws_menu(update, context, "Аккаунтов нет — добавьте хотя бы один.")
+        return
+    await safe_edit_text(q, context, "🔄 Опрашиваю AWS...")
+    instances, errors = await asyncio.to_thread(aws_fetch_all)
+    rep = aws_apply_sync(instances)
+    names = {a["id"]: a.get("note", a["id"]) for a in load_aws_accounts()}
+    lines = ["🔄 <b>Сверка с AWS</b>", f"Серверов в AWS: {len(instances)}", ""]
+    if rep["linked"]:
+        lines.append("🔗 <b>Привязаны:</b>")
+        lines += [f"  • <code>{ip}</code> ({escape(lb)})" for ip, lb in rep["linked"]]
+    if rep["moved"]:
+        lines.append("🔀 <b>IP изменился в AWS — пул обновлён:</b>")
+        lines += [f"  • <code>{o}</code> → <code>{n}</code> ({escape(lb)})" for o, n, lb in rep["moved"]]
+    if rep["missing"]:
+        lines.append("❓ <b>Привязаны, но сервер не найден в AWS:</b>")
+        lines += [f"  • <code>{ip}</code> ({escape(lb)}) — {escape(inst)}" for ip, lb, inst in rep["missing"]]
+    if rep["unpooled"]:
+        lines.append("➖ <b>Есть в AWS, нет в пуле Авто IP:</b>")
+        lines += [f"  • <code>{ip}</code> — {escape(names.get(acc, acc))}" for ip, _i, acc in rep["unpooled"]]
+    if errors:
+        lines.append("🔴 <b>Ошибки:</b>")
+        lines += [f"  • {escape(n)} / {r}: <code>{escape(t)}</code>" for n, r, t in errors]
+    if not any(rep.values()) and not errors:
+        lines.append("✅ Всё совпадает.")
+    linked = sum(1 for e in load_ip_pool() if e.get("aws"))
+    lines.append(f"\nПривязано к AWS: {linked}")
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aws_back_kb())
+
 
 # =====================================================================
 #  AUTO IP — menu & handlers
