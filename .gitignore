@@ -24,3 +24,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# task specs — local only, never commit (describe infrastructure)
+TASK_*.md
