@@ -9404,6 +9404,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_account_view(update, context, data[len('aws_acc:'):])
     elif data.startswith('aws_acc_check:'):
         await aws_account_check(update, context, data[len('aws_acc_check:'):])
+    elif data.startswith('aws_acc_find:'):
+        await aws_account_find_regions(update, context, data[len('aws_acc_find:'):])
     elif data.startswith('aws_acc_reg:'):
         await aws_account_regions_start(update, context, data[len('aws_acc_reg:'):])
     elif data.startswith('aws_acc_rekey:'):
@@ -15210,6 +15212,39 @@ def aws_check_account(acc: dict) -> tuple:
         return False, _aws_err(e)
 
 
+# Regions where Lightsail exists (opt-in ones like eu-south-2 only answer once
+# the account enabled them — an error there is simply skipped).
+AWS_LS_REGIONS = [
+    "us-east-1", "us-east-2", "us-west-2", "ca-central-1",
+    "eu-west-1", "eu-west-2", "eu-west-3", "eu-central-1", "eu-north-1", "eu-south-2",
+    "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "ap-northeast-2", "ap-south-1",
+]
+
+
+def aws_discover_regions(acc: dict) -> tuple:
+    """Ask every Lightsail region in parallel which ones hold servers.
+    Returns (True, [regions with servers], total) or (False, error, 0) when
+    no region answered at all (bad keys / no rights)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(region):
+        try:
+            return region, len(aws_list_instances(acc, region)), ""
+        except Exception as e:
+            return region, None, _aws_err(e)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(probe, AWS_LS_REGIONS))
+    answered = [(r, n) for r, n, _ in results if n is not None]
+    if not answered:
+        errs = [e for _, n, e in results if n is None]
+        main = next((e for e in errs if "UnrecognizedClient" in e or "InvalidSignature" in e
+                     or "AccessDenied" in e or "SignatureDoesNotMatch" in e), errs[0] if errs else "нет ответа")
+        return False, main, 0
+    found = [r for r in AWS_LS_REGIONS if any(r == a and n > 0 for a, n in answered)]
+    return True, found, sum(n for _, n in answered)
+
+
 # --- static IP operations (used by the swap engine, stage 4) ---
 
 def aws_allocate_static_ip(acc: dict, region: str, name: str) -> tuple:
@@ -15694,13 +15729,19 @@ async def aws_add_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "regions": (old or {}).get("regions") or [AWS_DEFAULT_REGION],
             "added": (old or {}).get("added") or datetime.now(TM_TZ).strftime("%Y-%m-%d %H:%M"),
         }
-        msg = await update.message.reply_text("Сообщение удалено. 🔍 Проверяю ключи в AWS...")
-        ok, info = await asyncio.to_thread(aws_check_account, acc)
+        msg = await update.message.reply_text(
+            "Сообщение удалено. 🔍 Проверяю ключи и ищу серверы во всех регионах...")
+        ok, found, total = await asyncio.to_thread(aws_discover_regions, acc)
         if not ok:
             await msg.edit_text(
-                f"🔴 Ключи не работают, аккаунт НЕ сохранён:\n<code>{escape(info)}</code>",
+                f"🔴 Ключи не работают, аккаунт НЕ сохранён:\n<code>{escape(found)}</code>",
                 parse_mode="HTML", reply_markup=_aws_back_kb())
             return
+        # new account: regions where servers are; new keys: keep the old ones too
+        old_regions = (old or {}).get("regions") or []
+        regions = list(dict.fromkeys(old_regions + found)) or [AWS_DEFAULT_REGION]
+        acc["regions"] = regions
+        info = f"серверов: {total}, регионы: {', '.join(regions)}"
         if old:
             accounts[accounts.index(old)] = acc
         else:
@@ -15754,7 +15795,8 @@ async def aws_account_view(update: Update, context: ContextTypes.DEFAULT_TYPE, a
     if note:
         lines += ["", note]
     kb = [[InlineKeyboardButton("🔍 Проверить", callback_data=f"aws_acc_check:{acc_id}"),
-           InlineKeyboardButton("🌍 Регионы", callback_data=f"aws_acc_reg:{acc_id}")],
+           InlineKeyboardButton("🔎 Найти регионы", callback_data=f"aws_acc_find:{acc_id}")],
+          [InlineKeyboardButton("🌍 Регионы вручную", callback_data=f"aws_acc_reg:{acc_id}")],
           [InlineKeyboardButton("🔑 Заменить ключи", callback_data=f"aws_acc_rekey:{acc_id}"),
            InlineKeyboardButton("🗑 Удалить", callback_data=f"aws_acc_del:{acc_id}")],
           [InlineKeyboardButton("◀️ Аккаунты", callback_data="aws_accs")]]
@@ -15769,6 +15811,30 @@ async def aws_account_check(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
     ok, info = await asyncio.to_thread(aws_check_account, acc)
     note = f"✅ Ключи работают, {info}." if ok else f"🔴 Ошибка: <code>{escape(info)}</code>"
+    await aws_account_view(update, context, acc_id, note)
+
+
+async def aws_account_find_regions(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str):
+    q = update.callback_query
+    acc = aws_account(acc_id)
+    if not acc:
+        await aws_accounts_menu(update, context)
+        return
+    await safe_edit_text(q, context, "🔎 Ищу серверы во всех регионах Lightsail...")
+    ok, found, total = await asyncio.to_thread(aws_discover_regions, acc)
+    if not ok:
+        await aws_account_view(update, context, acc_id, f"🔴 Ошибка: <code>{escape(found)}</code>")
+        return
+    if found:
+        accounts = load_aws_accounts()
+        for a in accounts:
+            if a.get("id") == acc_id:
+                a["regions"] = found
+        save_aws_accounts(accounts)
+        note = (f"✅ Серверов: {total}, регионы: <code>{', '.join(found)}</code>\n"
+                f"Нажмите «🔄 Сверить с AWS», чтобы привязать их к пулу.")
+    else:
+        note = "Серверов не найдено ни в одном регионе — регионы не изменены."
     await aws_account_view(update, context, acc_id, note)
 
 
