@@ -16586,29 +16586,97 @@ async def aws_account_regions_receive(update: Update, context: ContextTypes.DEFA
                                     reply_markup=_aws_back_kb(f"aws_acc:{acc_id}", "◀️ Аккаунт"))
 
 
+def ip_in_use(ip: str) -> list:
+    """Who is pointed at `ip` right now: ['АГТС', 'группа g1', ...]. Such an
+    IP must not vanish from the pool — Auto IP would stop watching it."""
+    who = []
+    for isp in ISP_LIST:
+        if _get_current_isp_ip(isp) == ip:
+            who.append(ISP_NAMES.get(isp, isp))
+    for gid, g in load_ip_groups().items():
+        if g.get("ip") == ip:
+            who.append(f"группа {g.get('name', gid)}")
+    if not auto_ip_state.get("isp_mode") and rr_read_file(RR_IP_FILE, "").strip() == ip:
+        who.append("общий IP")
+    return who
+
+
+def _aws_account_footprint(acc_id: str) -> tuple:
+    """Pool entries bound to the account, split into (free, busy).
+    busy = [(entry, [who uses it])]."""
+    free, busy = [], []
+    for e in load_ip_pool():
+        if (e.get("aws") or {}).get("account") != acc_id:
+            continue
+        who = ip_in_use(e["ip"])
+        if who:
+            busy.append((e, who))
+        else:
+            free.append(e)
+    return free, busy
+
+
+def aws_account_purge(acc_id: str) -> tuple:
+    """Remove the account and every trace of its servers that is safe to
+    remove: free pool entries and their GOST records go; entries something
+    is still pointed at stay (only their AWS binding is dropped).
+    Returns (removed_entries, kept_busy)."""
+    free, busy = _aws_account_footprint(acc_id)
+    save_aws_accounts([a for a in load_aws_accounts() if a.get("id") != acc_id])
+    gone = {e["ip"] for e in free}
+    pool = []
+    for e in load_ip_pool():
+        if e["ip"] in gone:
+            continue
+        if (e.get("aws") or {}).get("account") == acc_id:
+            e.pop("aws", None)
+        pool.append(e)
+    save_ip_pool(pool)
+    servers = load_gost_servers()
+    if any(ip in servers for ip in gone):
+        for ip in gone:
+            servers.pop(ip, None)
+        save_gost_servers(servers)
+    for ip in gone:
+        rr_append_history(f"POOL: {ip} удалён вместе с аккаунтом AWS {acc_id}")
+    return free, busy
+
+
 async def aws_account_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str, confirmed: bool):
     q = update.callback_query
     acc = aws_account(acc_id)
     if not acc:
         await aws_accounts_menu(update, context)
         return
+    name = escape(acc.get("note", acc_id))
     if not confirmed:
-        await safe_edit_text(q, context,
-            f"🗑 Удалить аккаунт <b>{escape(acc.get('note', acc_id))}</b> из бота?\n\n"
-            f"В AWS ничего не удаляется — серверы и IP остаются. Бот просто перестанет "
-            f"менять IP этого аккаунта, привязка серверов в пуле снимается.",
-            parse_mode="HTML",
+        free, busy = _aws_account_footprint(acc_id)
+        lines = [f"🗑 Удалить аккаунт <b>{name}</b> из бота?", ""]
+        if free:
+            lines.append("Будут удалены из «Авто IP» и «GOST серверов»:")
+            lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))})" for e in free]
+        if busy:
+            lines.append("")
+            lines.append("⚠️ Останутся — на них сейчас сидят:")
+            lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))}) — {escape(', '.join(w))}"
+                      for e, w in busy]
+            lines.append("Переведите их на другой IP и удалите вручную.")
+        if not free and not busy:
+            lines.append("Серверов этого аккаунта в пуле нет.")
+        lines += ["", "В самом AWS ничего не удаляется — серверы и IP там остаются."]
+        await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Да, удалить", callback_data=f"aws_acc_delyes:{acc_id}")],
                 [InlineKeyboardButton("◀️ Нет", callback_data=f"aws_acc:{acc_id}")]]))
         return
-    save_aws_accounts([a for a in load_aws_accounts() if a.get("id") != acc_id])
-    pool = load_ip_pool()
-    for e in pool:
-        if (e.get("aws") or {}).get("account") == acc_id:
-            e.pop("aws", None)
-    save_ip_pool(pool)
-    await aws_menu(update, context, f"🗑 Аккаунт {escape(acc.get('note', acc_id))} удалён из бота.")
+    free, busy = aws_account_purge(acc_id)
+    note = f"🗑 Аккаунт {name} удалён из бота."
+    if free:
+        note += "\nУдалены из Авто IP и GOST: " + ", ".join(f"<code>{e['ip']}</code>" for e in free)
+    if busy:
+        note += ("\n⚠️ Оставлены (в работе): " +
+                 "; ".join(f"<code>{e['ip']}</code> — {escape(', '.join(w))}" for e, w in busy))
+    await aws_menu(update, context, note)
 
 
 async def aws_sync_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
