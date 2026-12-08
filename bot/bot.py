@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.5"
+BOT_VERSION = "HYBRID OVPN+RR v2.6"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -1744,37 +1744,21 @@ async def rtunnel_deploy_select(update: Update, context: ContextTypes.DEFAULT_TY
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def rtunnel_deploy_one(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
-    """Deploy tunnel to a single router."""
-    q = update.callback_query
-    await q.answer()
-
+def _rtunnel_deploy_exec(cn: str):
+    """Core of «обратный туннель → залить на роутер» without UI.
+    Returns (ok, detail). detail is a short status on success, else the error."""
     ts = load_tunnel_server()
     privkey = tunnel_get_privkey()
     if not ts.get("ip") or not privkey:
-        await safe_edit_text(q, context, "❌ Сервер или ключ не настроены.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_menu')]]))
-        return
-
-    # Assign port if needed
+        return False, "Сервер или ключ обратного туннеля не настроены"
     port = tunnel_assign_port(cn)
     if not port:
-        await safe_edit_text(q, context, f"❌ Нет свободных портов для {cn}.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_menu')]]))
-        return
-
+        return False, f"Нет свободных портов для {cn}"
     routers = load_routers()
     r = routers.get(cn)
     if not r:
-        await safe_edit_text(q, context, f"❌ Роутер {cn} не найден.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_menu')]]))
-        return
-
-    await safe_edit_text(q, context, f"⏳ Заливаю туннель на {cn} (порт {port})...")
-
-    # Cleanup stale port on tunnel server before deploy
+        return False, f"Роутер {cn} не найден"
     _tunnel_cleanup_port(port)
-
     tunnel_ip = ts["ip"]
     ssh_port = ts.get("ssh_port", 22)
     ssh_user = ts.get("ssh_user", "root")
@@ -1874,29 +1858,32 @@ async def rtunnel_deploy_one(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "sh /etc/storage/vpnc_script.sh"
         )
 
+    ok, out = router_ssh_exec(cn, cmd)
+    if ok and "TUNNEL_DEPLOY_OK" in out:
+        routers[cn]["tunnel_deployed"] = True
+        save_routers(routers)
+        return True, f"порт {port}, сервер {ts['ip']}:{ts.get('ssh_port', 22)}"
+    return False, (out or "")[:500]
+
+
+async def rtunnel_deploy_one(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    """Deploy tunnel to a single router (UI wrapper over _rtunnel_deploy_exec)."""
+    q = update.callback_query
+    await q.answer()
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_deploy_select')]])
+    await safe_edit_text(q, context, f"⏳ Заливаю туннель на {cn}...")
     try:
-        ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
-
-        if ok and "TUNNEL_DEPLOY_OK" in out:
-            routers[cn]["tunnel_deployed"] = True
-            save_routers(routers)
-            await safe_edit_text(q, context,
-                f"✅ Туннель залит на <b>{cn}</b>\n"
-                f"Порт: <b>{port}</b>\n"
-                f"Сервер: <code>{tunnel_ip}:{ssh_port}</code>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_deploy_select')]]))
-        else:
-            await safe_edit_text(q, context,
-                f"❌ Ошибка деплоя на {cn}:\n<pre>{escape(out[:500])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_deploy_select')]]))
+        ok, detail = await asyncio.to_thread(_rtunnel_deploy_exec, cn)
     except Exception as e:
-        await safe_edit_text(q, context,
-            f"❌ Ошибка: {escape(str(e)[:500])}",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='rt_deploy_select')]]))
-
+        await safe_edit_text(q, context, f"❌ Ошибка: {escape(str(e)[:500])}",
+                             parse_mode="HTML", reply_markup=back)
+        return
+    if ok:
+        await safe_edit_text(q, context, f"✅ Туннель залит на <b>{cn}</b>\n{escape(detail)}",
+                             parse_mode="HTML", reply_markup=back)
+    else:
+        await safe_edit_text(q, context, f"❌ Ошибка деплоя на {cn}:\n<pre>{escape(detail)}</pre>",
+                             parse_mode="HTML", reply_markup=back)
 
 async def rtunnel_deploy_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Deploy tunnel to all online routers."""
@@ -7428,13 +7415,16 @@ def _ssh_menu_kb(count: int) -> list:
         [InlineKeyboardButton("🗑️ Удалить", callback_data='ssh_select_delete')],
         [InlineKeyboardButton("📡 Пинг всех", callback_data='ssh_ping_all')],
         [InlineKeyboardButton("🔍 Статус роутера", callback_data='ssh_select_status')],
+        [InlineKeyboardButton("🚀 Полная настройка", callback_data='ssh_fullsetup_select')],
         [InlineKeyboardButton("📦 Залить скрипт", callback_data='ssh_select_deploy'),
          InlineKeyboardButton("📋 Версия", callback_data='ssh_check_ver')],
         [InlineKeyboardButton("🩺 Отставшие роутеры", callback_data='ssh_laggards')],
         [InlineKeyboardButton("🩹 Лечение", callback_data='ssh_select_heal')],
         [InlineKeyboardButton("🔁 Перезагрузка", callback_data='ssh_select_reboot')],
         [InlineKeyboardButton("💻 Команда", callback_data='ssh_select_cmd')],
-        [InlineKeyboardButton("🔑 Сменить пароль", callback_data='ssh_chpass_menu')],
+        [InlineKeyboardButton("🔑 Сменить пароль", callback_data='ssh_chpass_menu'),
+         InlineKeyboardButton("🔑 Пароль роутеров " + ("✅" if router_std_password() else "❌"),
+                              callback_data='ssh_stdpass')],
         [InlineKeyboardButton("📝 Конфиг OpenVPN", callback_data='oec_menu')],
         [InlineKeyboardButton("🔗 Обратный туннель", callback_data='rt_menu')],
         [InlineKeyboardButton("📶 Спидтест", callback_data='ssh_speed_menu')],
@@ -7782,6 +7772,9 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
             hint = ""
             context.user_data.pop('await_ssh_add', None)
         kb = [[InlineKeyboardButton("✅ Готово", callback_data='ssh_routers')]]
+        if len(added) == 1:
+            kb.insert(0, [InlineKeyboardButton(f"🚀 Полная настройка {added[0]}",
+                                               callback_data=f'ssh_fullsetup:{added[0]}')])
         await update.message.reply_text(
             (result or "Ничего не добавлено.") + hint +
             ("\n\nОтправьте ещё или нажмите Готово." if available else ""),
@@ -7885,6 +7878,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
     # SSH change password text input
     if context.user_data.get('await_ssh_chpass'):
         await ssh_chpass_receive(update, context); return
+    if context.user_data.get('await_ssh_stdpass'):
+        await ssh_stdpass_receive(update, context); return
     # SSH WiFi password change text input
     if context.user_data.get('await_ssh_wifipass'):
         await ssh_wifipass_receive(update, context); return
@@ -9090,6 +9085,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_text(q, context, "Роутер не найден.")
 
     # --- Change password callbacks ---
+    elif data == 'ssh_fullsetup_select':
+        await ssh_select_router(update, context, 'ssh_fullsetup')
+    elif data.startswith('ssh_fullsetup_go:'):
+        await ssh_fullsetup_run(update, context, data[len('ssh_fullsetup_go:'):])
+    elif data.startswith('ssh_fullsetup:'):
+        await ssh_fullsetup_confirm(update, context, data[len('ssh_fullsetup:'):])
+    elif data == 'ssh_stdpass':
+        await ssh_stdpass_start(update, context)
     elif data == 'ssh_chpass_menu':
         await ssh_chpass_mode_menu(update, context)
     elif data == 'ssh_chpass_one':
@@ -11867,6 +11870,173 @@ async def ssh_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data='ssh_routers')]]))
 
+# =====================================================================
+#  ROUTER — Полная настройка (one-button provisioning)
+# =====================================================================
+ROUTER_SETUP_FILE = "/root/monitor_bot/router_setup.json"
+
+
+def router_std_password() -> str:
+    try:
+        with open(ROUTER_SETUP_FILE, encoding="utf-8") as f:
+            return (json.load(f) or {}).get("admin_password", "") or ""
+    except Exception:
+        return ""
+
+
+def router_save_std_password(pw: str):
+    atomic_write(ROUTER_SETUP_FILE, json.dumps({"admin_password": pw}, ensure_ascii=False), mode=0o600)
+
+
+def _deploy_front_ip() -> str:
+    try:
+        with open(DEPLOY_FRONT_IP_FILE) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+async def ssh_stdpass_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_ssh_stdpass'] = True
+    cur = router_std_password()
+    state = f"сейчас задан ({len(cur)} симв.)" if cur else "сейчас НЕ задан"
+    await safe_edit_text(q, context,
+        f"🔑 <b>Стандартный пароль админки роутеров</b> — {state}.\n\n"
+        f"Пришлите новый пароль (одним словом, без пробелов). Сообщение будет сразу удалено.\n"
+        f"Его ставит «🚀 Полная настройка» на новые роутеры.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data='ssh_routers')]]))
+
+
+async def ssh_stdpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_ssh_stdpass', None)
+    pw = (update.message.text or "").strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if not pw or ' ' in pw:
+        context.user_data['await_ssh_stdpass'] = True
+        await update.message.reply_text("Сообщение удалено. Пароль одним словом без пробелов. Ещё раз:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data='ssh_routers')]]))
+        return
+    router_save_std_password(pw)
+    await update.message.reply_text("✅ Сообщение удалено, стандартный пароль роутеров сохранён.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ SSH Роутеры", callback_data='ssh_routers')]]))
+
+
+def _fullsetup_back_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("◀️ SSH Роутеры", callback_data='ssh_routers')]])
+
+
+async def ssh_fullsetup_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    q = update.callback_query
+    await q.answer()
+    if cn not in load_routers():
+        await safe_edit_text(q, context, "Роутер не найден.", reply_markup=_fullsetup_back_kb())
+        return
+    if not router_std_password():
+        await safe_edit_text(q, context,
+            "⚠️ Сначала задайте «🔑 Пароль роутеров» — он нужен для последнего шага.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔑 Задать пароль роутеров", callback_data='ssh_stdpass')],
+                [InlineKeyboardButton("◀️ SSH Роутеры", callback_data='ssh_routers')]]))
+        return
+    front = _deploy_front_ip()
+    front_line = (f"Фронт для заливки: <code>{escape(front)}</code>" if front
+                  else "⚠️ Нет сохранённого фронт-IP — один раз сделайте «📦 Залить скрипт» вручную.")
+    await safe_edit_text(q, context,
+        f"🚀 <b>Полная настройка {escape(cn)}</b>\n\n"
+        f"Шаги по порядку:\n"
+        f"1. Проверка SSH\n2. Залить скрипт (+ ISP-тег по шлюзу)\n"
+        f"3. Обратный туннель\n4. Сменить пароль админки (роутер перезагрузится)\n\n"
+        f"{front_line}\n\nГруппу для АГТС назначишь потом вручную.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚀 Поехали", callback_data=f'ssh_fullsetup_go:{cn}')],
+            [InlineKeyboardButton("◀️ Отмена", callback_data='ssh_routers')]]))
+
+
+async def ssh_fullsetup_run(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    q = update.callback_query
+    await q.answer()
+    if cn not in load_routers():
+        await safe_edit_text(q, context, "Роутер не найден.", reply_markup=_fullsetup_back_kb())
+        return
+    pw = router_std_password()
+    if not pw:
+        await safe_edit_text(q, context, "⚠️ Не задан пароль роутеров.", reply_markup=_fullsetup_back_kb())
+        return
+    front = _deploy_front_ip()
+    if not front:
+        await safe_edit_text(q, context,
+            "⚠️ Нет сохранённого фронт-IP. Один раз сделайте «📦 Залить скрипт» вручную, потом повторите.",
+            reply_markup=_fullsetup_back_kb())
+        return
+    log = [f"🚀 <b>Полная настройка {escape(cn)}</b>", ""]
+
+    async def show():
+        await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML")
+
+    def fin(line):
+        log.append("")
+        log.append(line)
+
+    # 1. SSH probe — a freshly set-up router may not have SSH up yet
+    log.append("1️⃣ Проверяю SSH...")
+    await show()
+    ok, out = await asyncio.to_thread(router_ssh_exec, cn, "echo RRPROBE")
+    if not (ok and "RRPROBE" in out):
+        log[-1] = "1️⃣ 🔴 SSH не отвечает"
+        fin("Роутер ещё не поднялся (или оффлайн). Подожди и нажми «🚀 Полная настройка» снова.")
+        await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML", reply_markup=_fullsetup_back_kb())
+        return
+    log[-1] = "1️⃣ ✅ SSH на связи"
+
+    # 2. Deploy script (+ ISP autotag by gateway)
+    log.append("2️⃣ Заливаю скрипт...")
+    await show()
+    ok, out, tag = await asyncio.to_thread(_router_deploy_exec, cn, front)
+    if not ok:
+        log[-1] = "2️⃣ 🔴 Заливка скрипта не прошла"
+        fin(f"<pre>{escape((out or '')[:500])}</pre>Пароль админки не трогал — можно повторить.")
+        await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML", reply_markup=_fullsetup_back_kb())
+        return
+    log[-1] = "2️⃣ ✅ Скрипт залит" + (f" · {escape(tag)}" if tag else "")
+
+    # 3. Reverse tunnel
+    log.append("3️⃣ Заливаю обратный туннель...")
+    await show()
+    ok, detail = await asyncio.to_thread(_rtunnel_deploy_exec, cn)
+    if not ok:
+        log[-1] = "3️⃣ 🔴 Туннель не прошёл"
+        fin(f"<pre>{escape((detail or '')[:400])}</pre>Пароль админки не трогал — можно повторить.")
+        await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML", reply_markup=_fullsetup_back_kb())
+        return
+    log[-1] = f"3️⃣ ✅ Туннель залит ({escape(detail)})"
+
+    # 4. Change admin password — LAST, reboots the router
+    log.append("4️⃣ Меняю пароль админки (роутер перезагрузится)...")
+    await show()
+    ok, out = await asyncio.to_thread(_router_chpass_exec, cn, pw)
+    if not ok:
+        log[-1] = "4️⃣ ⚠️ Пароль админки не сменился"
+        fin(f"<pre>{escape((out or '')[:300])}</pre>Скрипт и туннель уже на месте. Смени пароль отдельно "
+            f"(«🔑 Сменить пароль»).")
+        await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML", reply_markup=_fullsetup_back_kb())
+        return
+    log[-1] = "4️⃣ ✅ Пароль сменён, роутер перезагружается"
+
+    isp = load_routers().get(cn, {}).get("isp", "")
+    isp_line = {"agts": "🏢 АГТС — не забудь назначить группу в «Авто IP».",
+                "telekom": "📡 Телеком — готов, группу назначать не надо."}.get(isp,
+                "🏷 Провайдер не определён — проверь ISP-тег вручную.")
+    fin(f"✅ <b>Готово.</b> {isp_line}")
+    await safe_edit_text(q, context, "\n".join(log), parse_mode="HTML", reply_markup=_fullsetup_back_kb())
+
+
 async def ssh_select_router(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str):
     q = update.callback_query
     routers = load_routers()
@@ -11892,6 +12062,7 @@ async def ssh_select_router(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         'ssh_edit': '✏️ Выберите роутер для редактирования',
         'ssh_delete': '🗑️ Выберите роутер для удаления',
         'ssh_chpass': '🔑 Выберите роутер для смены пароля',
+        'ssh_fullsetup': '🚀 Выберите роутер для полной настройки',
         'oec_rem': '🌐 Выберите роутер для Remote',
         'oec_full': '📝 Выберите роутер для конфига',
     }
@@ -12791,6 +12962,29 @@ async def ssh_chpass_multi_select(update: Update, context: ContextTypes.DEFAULT_
     await safe_edit_text(q, context, "🔑 Выберите роутеры для смены пароля:",
         reply_markup=InlineKeyboardMarkup(kb))
 
+def _router_chpass_exec(cn: str, password: str):
+    """Set the router admin (web UI) password and reboot it. Updates the stored
+    password so later SSH keeps working. Returns (ok, out)."""
+    routers = load_routers()
+    if cn not in routers:
+        return False, "не найден"
+    safe_pw = password.replace("'", "'\\''")
+    cmd = (
+        f"nvram set http_passwd='{safe_pw}' && "
+        f'nvram commit && mtd_storage.sh save && '
+        f'echo "CHPASS_OK" && '
+        f'( sleep 2 ; reboot ) > /dev/null 2>&1 &'
+    )
+    ok, out = router_ssh_exec(cn, cmd)
+    if ok and "CHPASS_OK" in out:
+        routers = load_routers()
+        if cn in routers:
+            routers[cn]["password"] = password
+            save_routers(routers)
+        return True, out
+    return False, out
+
+
 async def ssh_chpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Receive login/password and execute change on target routers."""
     if not context.user_data.get('await_ssh_chpass'):
@@ -12821,14 +13015,6 @@ async def ssh_chpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE)
     total = len(target_list)
     msg = await update.message.reply_text(
         f"🔑 Меняю пароль... 0/{total}  ░░░░░░░░░░ 0%")
-    # Escape password for shell — single quotes prevent $, #, !, etc. interpretation
-    safe_pw = password.replace("'", "'\\''")
-    chpass_cmd = (
-        f"nvram set http_passwd='{safe_pw}' && "
-        f'nvram commit && mtd_storage.sh save && '
-        f'echo "CHPASS_OK" && '
-        f'( sleep 2 ; reboot ) > /dev/null 2>&1 &'
-    )
     results = []
     done = 0
     last_edit = 0
@@ -12838,9 +13024,8 @@ async def ssh_chpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE)
             results.append(f"🔴 <b>{cn}</b> — не найден")
             done += 1
             continue
-        ok, out = await asyncio.to_thread(router_ssh_exec, cn, chpass_cmd)
-        if ok and 'CHPASS_OK' in out:
-            routers[cn]['password'] = password
+        ok, out = await asyncio.to_thread(_router_chpass_exec, cn, password)
+        if ok:
             results.append(f"✅ <b>{cn}</b> — пароль изменён, reboot")
         else:
             results.append(f"❌ <b>{cn}</b> — {escape(out[:200])}")
@@ -12856,46 +13041,24 @@ async def ssh_chpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 last_edit = now_t
             except Exception:
                 pass
-    save_routers(routers)
     report = "🔑 <b>Смена пароля:</b>\n\n" + "\n".join(results)
     await msg.edit_text(report, parse_mode="HTML")
 
-async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_msg=None):
-    """Execute full deploy script on router. Called from text input or button."""
-    # Save front IP for next time
+def _router_deploy_exec(cn: str, front_ip: str):
+    """Core of «залить скрипт» without any Telegram UI. Saves the front IP for
+    next time, auto-tags the router's ISP by WAN gateway (ISP mode), pushes
+    update_script + domains + cron and runs it once. Returns (ok, out, tag_note)."""
     try:
         with open(DEPLOY_FRONT_IP_FILE, "w") as f:
             f.write(front_ip)
     except Exception:
         pass
     routers = load_routers()
-    r = routers.get(cn)
-    if not r:
-        if edit_msg:
-            await safe_edit_text(edit_msg, context, f"Роутер {cn} не найден.")
-        else:
-            await msg_or_update.reply_text(f"Роутер {cn} не найден.")
-        return
-    ip = get_router_ip(cn)
-    if not ip:
-        text = f"🔴 {cn} — нет IP (оффлайн?)."
-        if edit_msg:
-            await safe_edit_text(edit_msg, context, text)
-        else:
-            await msg_or_update.reply_text(text)
-        return
-    if edit_msg:
-        await safe_edit_text(edit_msg, context,
-            f"📦 Заливаю скрипт на <b>{cn}</b> через <code>{front_ip}</code>...",
-            parse_mode="HTML")
-        msg = edit_msg.message
-    else:
-        msg = await msg_or_update.reply_text(
-            f"📦 Заливаю скрипт на <b>{cn}</b> через <code>{front_ip}</code>...",
-            parse_mode="HTML")
-    # No ISP tag and no group: tag it by WAN gateway first (ISP mode)
-    tag_note = await asyncio.to_thread(router_autotag_isp, cn)
-    # Build the full deploy command (heal first, then deploy)
+    if cn not in routers:
+        return False, f"Роутер {cn} не найден", ""
+    if not get_router_ip(cn):
+        return False, f"{cn} — нет IP (оффлайн?)", ""
+    tag_note = router_autotag_isp(cn)
     deploy_cmd = (
         f'cat /dev/null > /etc/storage/started_script.sh ; '
         # Restore tunnel autostart if tunnel.sh exists
@@ -12926,12 +13089,23 @@ async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_ms
         f'}} || {{ echo "=== ABORTED ===" ; rm -f /tmp/us.sh ; }}'
     )
     ok, out = router_ssh_exec(cn, deploy_cmd)
-    short = out.strip()[:3000] if out else "—"
-    icon = "✅" if ok and "DEPLOY OK" in out else "❌"
+    return (ok and "DEPLOY OK" in out), out, tag_note
+
+
+async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_msg=None):
+    """Execute full deploy script on router. Called from text input or button."""
+    if edit_msg:
+        await safe_edit_text(edit_msg, context,
+            f"📦 Заливаю скрипт на <b>{cn}</b> через <code>{front_ip}</code>...", parse_mode="HTML")
+        msg = edit_msg.message
+    else:
+        msg = await msg_or_update.reply_text(
+            f"📦 Заливаю скрипт на <b>{cn}</b> через <code>{front_ip}</code>...", parse_mode="HTML")
+    ok, out, tag_note = await asyncio.to_thread(_router_deploy_exec, cn, front_ip)
+    short = (out or "—").strip()[:2800]
+    icon = "✅" if ok else "❌"
     note = f"\n{escape(tag_note)}" if tag_note else ""
-    await msg.edit_text(
-        f"{icon} <b>Деплой на {cn}</b>:{note}\n<pre>{escape(short[:2800])}</pre>",
-        parse_mode="HTML")
+    await msg.edit_text(f"{icon} <b>Деплой на {cn}</b>:{note}\n<pre>{escape(short)}</pre>", parse_mode="HTML")
 
 async def ssh_deploy_receive_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Receive front IP for deploy, then execute full deploy script on router."""
@@ -14094,6 +14268,19 @@ HELP_TEXT = f"""
 
 🖥️ SSH Роутеры
   Управление роутерами через SSH:
+  🚀 Полная настройка — всё для нового роутера
+    одной кнопкой (после «Добавить» бот сам её
+    предложит). По порядку: проверка SSH →
+    залить скрипт (+ ISP-тег по шлюзу) →
+    обратный туннель → сменить пароль админки
+    на стандартный (роутер перезагрузится).
+    Пароль админки — последним: если шаг до него
+    упал, бот останавливается, роутер остаётся
+    на дефолтном пароле, можно жать снова.
+    Группу для АГТС назначаешь потом сам.
+    🔑 Пароль роутеров — задать стандартный
+    пароль (один раз), его и ставит «Полная
+    настройка». Сообщение с паролем удаляется.
   • Список / Добавить (один или несколько) / Редактировать / Удалить
   • Пинг всех — проверить доступность
   • Статус роутера — детальная информация:
