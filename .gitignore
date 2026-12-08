@@ -27,3 +27,6 @@ Thumbs.db
 
 # task specs — local only, never commit (describe infrastructure)
 TASK_*.md
+
+# local tests (describe infrastructure) — never commit
+.local_tests/

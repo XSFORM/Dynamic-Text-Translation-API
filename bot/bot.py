@@ -14479,6 +14479,15 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   замены в сообщении. Старый IP в чёрный
   список не попадает.
 📜 Журнал замен — последние замены.
+🟢/🔴 Состояние аккаунтов — фоновая проверка
+  раз в 15 мин: «🔴 аккаунт недоступен» после
+  2 неудач подряд (обычно AWS приостановил
+  аккаунт), «🟢 снова работает» — сразу.
+  Значок у каждого аккаунта в 📋 Аккаунты.
+  В уведомлении «Хостинг недоступен» для
+  фронта на AWS бот дописывает диагноз:
+  аккаунт приостановлен / сервер остановлен /
+  сервер работает (проблема внутри сервера).
 🚫 Чёрный список — IP, которые бот не
   поставит на сервер:
     🔴 Блокнутые — бот добавляет сам
@@ -14912,10 +14921,11 @@ async def _auto_ip_check_groups(app, pool: list):
                 aws_swap_bg(cur, "blocked")
             label = next((e.get("label", "") for e in pool if e["ip"] == new_ip), "")
             reason_text = "🚫 TM заблокировал" if reason == "blocked" else "⚠️ Хостинг недоступен"
+            diag = await aws_diag_suffix(cur) if reason == "hosting" else ""
             try:
                 await app.bot.send_message(ADMIN_ID,
                     f"🔄 <b>Авто-замена IP (группа {escape(name)})</b>\n\n"
-                    f"{reason_text}: <code>{cur}</code>\n"
+                    f"{reason_text}: <code>{cur}</code>{diag}\n"
                     f"✅ Новый IP: <code>{new_ip}</code> ({escape(label)})\n"
                     f"<i>{len(g['routers'])} роутеров подхватят в течение 5 минут.</i>",
                     parse_mode="HTML")
@@ -15005,11 +15015,12 @@ async def auto_ip_monitor(app):
                         reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
                         shared_note = ("\n🏢📡 Оба провайдера на одном общем IP."
                                        if label_entry.get("isp", "all") == "all" else "")
+                        diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                         try:
                             await app.bot.send_message(
                                 ADMIN_ID,
                                 f"🔄 <b>Авто-замена IP ({isp_name})</b>\n\n"
-                                f"{reason_text}: <code>{old_ip}</code>\n"
+                                f"{reason_text}: <code>{old_ip}</code>{diag}\n"
                                 f"✅ Новый IP: <code>{new_ip}</code> ({label}){shared_note}\n"
                                 f"<i>Общий IP не изменён.</i>",
                                 parse_mode="HTML"
@@ -15064,11 +15075,12 @@ async def auto_ip_monitor(app):
                     label_entry = next((e for e in pool if e["ip"] == new_ip), {})
                     label = label_entry.get("label", new_ip)
                     reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
+                    diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                     try:
                         await app.bot.send_message(
                             ADMIN_ID,
                             f"🔄 <b>Авто-замена IP</b>\n\n"
-                            f"{reason_text}: <code>{old_ip}</code>\n"
+                            f"{reason_text}: <code>{old_ip}</code>{diag}\n"
                             f"✅ Новый IP: <code>{new_ip}</code> ({label})\n"
                             f"Обновлено: {', '.join(changed)}\n"
                             f"Роутеры подхватят через RR.",
@@ -16094,6 +16106,132 @@ async def aws_toggle_autoswap(update: Update, context: ContextTypes.DEFAULT_TYPE
                    else "🔴 Автозамена AWS выключена.")
 
 
+# --- account health: diagnosis line + background watch ---
+AWS_ACC_STATE_FILE = "/root/monitor_bot/aws_acc_state.json"
+AWS_ACC_CHECK_S = 15 * 60        # watch interval
+AWS_ACC_FAILS_DOWN = 2           # failed checks in a row before "account down"
+_AWS_AUTH_ERRS = ("UnrecognizedClient", "InvalidSignature", "SignatureDoesNotMatch",
+                  "AccessDenied", "InvalidClientTokenId", "AuthFailure", "AccountBlocked",
+                  "NotAuthorized", "OptInRequired")
+AWS_STATE_RU = {"running": "работает", "stopped": "остановлен", "stopping": "останавливается",
+                "pending": "запускается", "starting": "запускается", "rebooting": "перезагружается"}
+
+
+def _aws_is_auth_err(text: str) -> bool:
+    return any(k in (text or "") for k in _AWS_AUTH_ERRS)
+
+
+def aws_diag_line(ip: str) -> str:
+    """Blocking. One line explaining a dead AWS front: account suspended /
+    server stopped / server running (problem inside). '' if not on AWS."""
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e or not e.get("aws"):
+        return ""
+    link = e["aws"]
+    acc = aws_account(link.get("account"))
+    if not acc:
+        return ""
+    name = acc.get("note", acc["id"])
+    try:
+        insts = aws_list_instances(acc, link["region"])
+    except Exception as ex:
+        err = _aws_err(ex)
+        if _aws_is_auth_err(err):
+            return f"☁️ Аккаунт {name}: ключи не принимаются — похоже, аккаунт приостановлен."
+        return f"☁️ Аккаунт {name}: AWS не ответил ({err[:120]})."
+    it = next((i for i in insts if i["instance"] == link.get("instance")), None)
+    if not it:
+        return f"☁️ Аккаунт {name} в порядке, но сервера {link.get('instance')} в нём больше нет."
+    state = it.get("state", "")
+    if state == "running":
+        return f"☁️ Аккаунт {name} в порядке, сервер работает — проблема внутри сервера (SSH/сеть)."
+    return f"☁️ Аккаунт {name} в порядке, сервер: {AWS_STATE_RU.get(state, state or '?')}."
+
+
+async def aws_diag_suffix(ip: str) -> str:
+    """'\\n☁️ …' for a notification, or '' — never raises, never waits > 25 s."""
+    try:
+        line = await asyncio.wait_for(asyncio.to_thread(aws_diag_line, ip), timeout=25)
+    except Exception:
+        return ""
+    return f"\n{escape(line)}" if line else ""
+
+
+def aws_acc_states() -> dict:
+    """{account_id: {"ok": bool|None, "fails": int, "since": ts, "err": str}}"""
+    try:
+        with open(AWS_ACC_STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _aws_acc_states_save(d: dict):
+    atomic_write(AWS_ACC_STATE_FILE, json.dumps(d, ensure_ascii=False))
+
+
+def aws_acc_mark(acc_id: str) -> str:
+    ok = aws_acc_states().get(acc_id, {}).get("ok")
+    return "🟢" if ok is True else ("🔴" if ok is False else "⚪")
+
+
+def aws_acc_watch_step(results: dict, now: float = None) -> list:
+    """Fold one round of checks {acc_id: (ok, info)} into the saved state.
+    Returns notifications [(acc_id, "down"|"up", info)]. Down only after
+    AWS_ACC_FAILS_DOWN failures in a row; up at the first success after down.
+    A first-ever success is silent."""
+    now = now or time.time()
+    states = aws_acc_states()
+    out = []
+    for acc_id, (ok, info) in results.items():
+        s = states.setdefault(acc_id, {"ok": None, "fails": 0, "since": now, "err": ""})
+        if ok:
+            if s.get("ok") is False:
+                out.append((acc_id, "up", info))
+            if s.get("ok") is not True:
+                s["since"] = now
+            s.update(ok=True, fails=0, err="")
+        else:
+            s["fails"] = s.get("fails", 0) + 1
+            s["err"] = info
+            if s["fails"] >= AWS_ACC_FAILS_DOWN and s.get("ok") is not False:
+                s.update(ok=False, since=now)
+                out.append((acc_id, "down", info))
+    for gone in [k for k in states if k not in results]:
+        states.pop(gone)          # account removed from the bot
+    _aws_acc_states_save(states)
+    return out
+
+
+async def aws_account_watch(app):
+    await asyncio.sleep(120)
+    while True:
+        try:
+            accounts = load_aws_accounts()
+            if accounts and _aws_boto3() is not None:
+                results = {}
+                for acc in accounts:
+                    results[acc["id"]] = await asyncio.to_thread(aws_check_account, acc)
+                names = {a["id"]: a.get("note", a["id"]) for a in accounts}
+                for acc_id, kind, info in aws_acc_watch_step(results):
+                    name = escape(names.get(acc_id, acc_id))
+                    if kind == "down":
+                        hint = (" — похоже, аккаунт приостановлен" if _aws_is_auth_err(info) else "")
+                        text = (f"🔴 <b>Аккаунт AWS {name} недоступен</b>{hint}\n"
+                                f"<code>{escape(info[:300])}</code>\n"
+                                f"Автозамена IP его серверов работать не будет, пока аккаунт не вернётся.")
+                    else:
+                        text = f"🟢 <b>Аккаунт AWS {name} снова работает</b> ({escape(info)})"
+                    try:
+                        await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning("aws_account_watch: %s", e)
+        await asyncio.sleep(AWS_ACC_CHECK_S)
+
+
 # --- UI ---
 
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
@@ -16115,7 +16253,7 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     lines.append(f"Аккаунтов: <b>{len(accounts)}</b>")
     for a in accounts:
         regions = ", ".join(a.get("regions") or [AWS_DEFAULT_REGION])
-        lines.append(f"  • {escape(a.get('note', a['id']))} — <code>{regions}</code> · ключ {_aws_mask(a.get('access_key'))}")
+        lines.append(f"  {aws_acc_mark(a['id'])} {escape(a.get('note', a['id']))} — <code>{regions}</code> · ключ {_aws_mask(a.get('access_key'))}")
     lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
     auto_on = aws_settings().get("autoswap")
     lines.append(f"Автозамена при блоке/шейпинге: <b>{'🟢 ВКЛ' if auto_on else '🔴 ВЫКЛ'}</b>")
@@ -16270,7 +16408,8 @@ def uuid_hex6() -> str:
 async def aws_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     accounts = load_aws_accounts()
-    kb = [[InlineKeyboardButton(f"☁️ {a.get('note', a['id'])}", callback_data=f"aws_acc:{a['id']}")]
+    kb = [[InlineKeyboardButton(f"{aws_acc_mark(a['id'])} {a.get('note', a['id'])}",
+                                callback_data=f"aws_acc:{a['id']}")]
           for a in accounts]
     kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
     text = "📋 <b>Аккаунты AWS</b>" if accounts else "Аккаунтов пока нет."
@@ -16284,7 +16423,14 @@ async def aws_account_view(update: Update, context: ContextTypes.DEFAULT_TYPE, a
         await aws_accounts_menu(update, context)
         return
     servers = [e for e in load_ip_pool() if (e.get("aws") or {}).get("account") == acc_id]
+    stt = aws_acc_states().get(acc_id, {})
+    if stt.get("ok") is not None:
+        since = datetime.fromtimestamp(stt.get("since", 0), TM_TZ).strftime("%d.%m %H:%M")
+        status = (f"🟢 работает с {since}" if stt["ok"] else f"🔴 недоступен с {since}")
+    else:
+        status = "⚪ ещё не проверялся фоном"
     lines = [f"☁️ <b>{escape(acc.get('note', acc_id))}</b>",
+             f"Состояние: {status}",
              f"Ключ: {_aws_mask(acc.get('access_key'))}",
              f"Регионы: <code>{', '.join(acc.get('regions') or [AWS_DEFAULT_REGION])}</code>",
              f"Добавлен: {acc.get('added', '?')}",
@@ -20803,6 +20949,7 @@ def main():
     loop.create_task(ipsrc_pending_watcher(app))
     loop.create_task(shaping_watch(app))
     loop.create_task(aws_static_sweeper(app))
+    loop.create_task(aws_account_watch(app))
     app.run_polling()
 
 if __name__ == '__main__':
