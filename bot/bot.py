@@ -15467,6 +15467,23 @@ AWS_LS_REGIONS = [
 ]
 
 
+AWS_REGION_LABELS = {
+    "us-east-1": "🇺🇸 N. Virginia", "us-east-2": "🇺🇸 Ohio", "us-west-2": "🇺🇸 Oregon",
+    "ca-central-1": "🇨🇦 Canada", "eu-west-1": "🇮🇪 Ireland", "eu-west-2": "🇬🇧 London",
+    "eu-west-3": "🇫🇷 Paris", "eu-central-1": "🇩🇪 Frankfurt", "eu-north-1": "🇸🇪 Stockholm",
+    "eu-south-2": "🇪🇸 Spain", "ap-southeast-1": "🇸🇬 Singapore", "ap-southeast-2": "🇦🇺 Sydney",
+    "ap-northeast-1": "🇯🇵 Tokyo", "ap-northeast-2": "🇰🇷 Seoul", "ap-south-1": "🇮🇳 Mumbai",
+}
+
+
+def aws_region_label(code: str, with_code: bool = False) -> str:
+    """'eu-central-1' -> '🇩🇪 Frankfurt' (or '🇩🇪 Frankfurt — eu-central-1')."""
+    name = AWS_REGION_LABELS.get(code)
+    if not name:
+        return code
+    return f"{name} — {code}" if with_code else name
+
+
 def aws_discover_regions(acc: dict) -> tuple:
     """Ask every Lightsail region in parallel which ones hold servers.
     Returns (True, [regions with servers], total) or (False, error, 0) when
@@ -16197,7 +16214,8 @@ def _aws_new_summary(n: dict) -> str:
         tpls = load_gost_templates() if n["setup"] == "gost" else load_fwd_templates()
         if n["tpl"] < len(tpls):
             setup += f" · шаблон «{escape(tpls[n['tpl']].get('name', ''))}»"
-    return (f"Аккаунт: <b>{escape(acc.get('note', '?'))}</b>\nРегион: <code>{n.get('region', '?')}</code>\n"
+    region = aws_region_label(n["region"], True) if n.get("region") else "?"
+    return (f"Аккаунт: <b>{escape(acc.get('note', '?'))}</b>\nРегион: {region}\n"
             f"Тариф: {b[2]}\nНастройка: {setup}" +
             (f"\nНазвание: <b>{escape(n['label'])}</b>" if n.get("label") else ""))
 
@@ -16232,11 +16250,12 @@ async def aws_new_step(update: Update, context: ContextTypes.DEFAULT_TYPE, step:
         n["acc"] = value
         mine = acc.get("regions") or [AWS_DEFAULT_REGION]
         rest = [r for r in AWS_LS_REGIONS if r not in mine]
-        kb = [[InlineKeyboardButton(f"⭐ {r}", callback_data=f"aws_new_reg:{r}")] for r in mine]
+        kb = [[InlineKeyboardButton(f"⭐ {aws_region_label(r, True)}", callback_data=f"aws_new_reg:{r}")]
+              for r in mine]
         row = []
         for r in rest:
-            row.append(InlineKeyboardButton(r, callback_data=f"aws_new_reg:{r}"))
-            if len(row) == 3:
+            row.append(InlineKeyboardButton(aws_region_label(r), callback_data=f"aws_new_reg:{r}"))
+            if len(row) == 2:
                 kb.append(row); row = []
         if row:
             kb.append(row)
@@ -16696,7 +16715,7 @@ async def aws_create_server(acc_id: str, region: str, bundle_key: str, label: st
     name = AWS_OWN_INSTANCE_PREFIX + os.urandom(4).hex()
     res["instance"] = name
 
-    await say(f"🖥 Создаю сервер {name} ({bundle[2]}, {region})...")
+    await say(f"🖥 Создаю сервер {name} ({bundle[2]}, {aws_region_label(region)})...")
     ok, err = await asyncio.to_thread(aws_create_instance, acc, region, name, bundle[1], userdata, label)
     if not ok:
         res["error"] = f"AWS не создал сервер: {err}"
@@ -16847,8 +16866,8 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
         kb.append([InlineKeyboardButton("📦 Установить boto3", callback_data="aws_install")])
     lines.append(f"Аккаунтов: <b>{len(accounts)}</b>")
     for a in accounts:
-        regions = ", ".join(a.get("regions") or [AWS_DEFAULT_REGION])
-        lines.append(f"  {aws_acc_mark(a['id'])} {escape(a.get('note', a['id']))} — <code>{regions}</code> · ключ {_aws_mask(a.get('access_key'))}")
+        regions = ", ".join(aws_region_label(r) for r in (a.get("regions") or [AWS_DEFAULT_REGION]))
+        lines.append(f"  {aws_acc_mark(a['id'])} {escape(a.get('note', a['id']))} — {regions} · ключ {_aws_mask(a.get('access_key'))}")
     lines.append(f"\nСерверов пула привязано к AWS: <b>{linked}</b> из {len(pool)}")
     auto_on = aws_settings().get("autoswap")
     lines.append(f"Автозамена при блоке/шейпинге: <b>{'🟢 ВКЛ' if auto_on else '🔴 ВЫКЛ'}</b>")
@@ -17031,7 +17050,7 @@ async def aws_account_view(update: Update, context: ContextTypes.DEFAULT_TYPE, a
     lines = [f"☁️ <b>{escape(acc.get('note', acc_id))}</b>",
              f"Состояние: {status}",
              f"Ключ: {_aws_mask(acc.get('access_key'))}",
-             f"Регионы: <code>{', '.join(acc.get('regions') or [AWS_DEFAULT_REGION])}</code>",
+             "Регионы: " + ", ".join(aws_region_label(r, True) for r in (acc.get('regions') or [AWS_DEFAULT_REGION])),
              f"Добавлен: {acc.get('added', '?')}",
              "", f"Серверов в пуле: {len(servers)}"]
     for e in servers:
