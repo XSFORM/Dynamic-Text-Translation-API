@@ -7548,12 +7548,19 @@ def _auto_ip_text_and_kb() -> tuple:
     isp_mode = auto_ip_state.get("isp_mode", False)
     ovpn_st = "🟢" if auto_ip_state["ovpn"] else "🔴"
     pptp_st = "🟢" if auto_ip_state["pptp"] else "🔴"
+    general_note = ""
+    if isp_mode:
+        general_note = f" (= {ISP_NAMES.get(GENERAL_FOLLOWS_ISP, GENERAL_FOLLOWS_ISP)})"
+        if current_ip and current_ip != _get_current_isp_ip(GENERAL_FOLLOWS_ISP):
+            general_note = " ⏳ выровняется за минуту"
     lines = [
         f"<b>🔄 Авто IP</b>",
         f"OVPN: {ovpn_st}  PPTP: {pptp_st}",
-        f"OpenVPN IP (общий): <code>{current_ip}</code>",
+        f"OpenVPN IP (общий): <code>{current_ip}</code>{general_note}",
         f"PPTP IP: <code>{pptp_ip}</code>",
     ]
+    if current_ip and current_ip not in {e["ip"] for e in pool}:
+        lines.append(f"⚠️ Общий IP <code>{current_ip}</code> не в пуле — его никто не проверяет!")
     if isp_mode:
         ip_agts = _get_current_isp_ip("agts") or "—"
         ip_telekom = _get_current_isp_ip("telekom") or "—"
@@ -7562,6 +7569,15 @@ def _auto_ip_text_and_kb() -> tuple:
         lines.append(f"🏢 АГТС: <code>{ip_agts}</code> (PPTP: <code>{pptp_agts}</code>)")
         lines.append(f"📡 Телеком: <code>{ip_telekom}</code> (PPTP: <code>{pptp_telekom}</code>)")
         lines.append("🔀 Режим ISP: <b>ВКЛ</b>")
+        try:
+            _grp = load_ip_groups()
+            untagged = sorted(cn for cn, r in load_routers().items()
+                              if r.get("isp") not in ISP_LIST and not ip_group_of(cn, _grp))
+        except Exception:
+            untagged = []
+        if untagged:
+            shown = ", ".join(escape(c) for c in untagged[:10]) + (" …" if len(untagged) > 10 else "")
+            lines.append(f"🏷 Без тега и группы ({len(untagged)}, берут общий): {shown}")
     else:
         lines.append("🔀 Режим ISP: ВЫКЛ")
     lines.append("")
@@ -7581,7 +7597,7 @@ def _auto_ip_text_and_kb() -> tuple:
          InlineKeyboardButton("🔎 Сверить", callback_data='aip_compare')],
     ]
     if isp_mode:
-        kb.append([InlineKeyboardButton("✏️ Сменить IP (общий)", callback_data='aip_switch_all')])
+        # the general IP follows АГТС in ISP mode — no separate button
         kb.append([
             InlineKeyboardButton("🏢 Сменить АГТС", callback_data='aip_switch_agts'),
             InlineKeyboardButton("📡 Сменить Телеком", callback_data='aip_switch_telekom'),
@@ -9821,16 +9837,8 @@ async def _do_ssh_deploy_multi(q_or_msg, context, targets: list, front_ip: str):
             results.append(f"❌ <b>{cn}</b> — не найден")
             done += 1
             continue
-        # Determine ISP-specific IP file for this router
-        isp_tag = r.get("isp", "")
-        isp_vpn_files = {"agts": "current_vpn_ip_agts.txt", "telekom": "current_vpn_ip_telekom.txt"}
-        isp_pptp_files = {"agts": "current_pptp_ip_agts.txt", "telekom": "current_pptp_ip_telekom.txt"}
-        isp_sed = ""
-        if isp_tag in isp_vpn_files:
-            isp_sed = (
-                f"sed -i 's|current_vpn_ip\\.txt|{isp_vpn_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-                f"sed -i 's|current_pptp_ip\\.txt|{isp_pptp_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-            )
+        # No ISP tag and no group: tag it by WAN gateway first (ISP mode)
+        tag_note = await asyncio.to_thread(router_autotag_isp, cn)
         deploy_cmd = (
             f'wget -q -O /tmp/us.sh http://{front_ip}/router/update_script.sh && '
             f'[ "$(grep -c is_reserved_ipv4 /tmp/us.sh)" -ge 3 ] && '
@@ -9859,9 +9867,10 @@ async def _do_ssh_deploy_multi(q_or_msg, context, targets: list, front_ip: str):
         )
         # In a thread, so one slow router doesn't freeze the bot for everyone.
         ok, out = await asyncio.to_thread(router_ssh_exec, cn, deploy_cmd)
+        tn = f" · {escape(tag_note)}" if tag_note else ""
         if ok and "DEPLOY OK" in out:
             if "FLASH_OK" in out:
-                results.append(f"✅ <b>{cn}</b>")
+                results.append(f"✅ <b>{cn}</b>{tn}")
             else:
                 flash_fail.append(cn)
                 results.append(f"⚠️ <b>{cn}</b> — залит, но НЕ сохранён во флеш")
@@ -10465,6 +10474,73 @@ def _detect_isp_by_gateway(gw: str) -> str:
     return ''
 
 
+ROUTER_ISP_GW_CMD = (
+    # Get default gateway and device from ip route
+    'gw=$(ip route 2>/dev/null | grep "^default" | head -1 | awk \'{print $3}\'); '
+    'dev=$(ip route 2>/dev/null | grep "^default" | head -1 | awk \'{print $5}\'); '
+    # Fallback to nvram if empty
+    '[ -z "$gw" -o "$gw" = "0.0.0.0" ] && gw=$(nvram get wan0_gateway 2>/dev/null); '
+    '[ -z "$dev" ] && dev=$(nvram get wan0_ifname_t 2>/dev/null); '
+    # Parse first two octets
+    'a=$(echo $gw | cut -d. -f1); '
+    'b=$(echo $gw | cut -d. -f2); '
+    # Direct detection by gateway
+    'if [ "$a" = "10" ]; then echo "ISP:agts"; '
+    'elif [ "$a" = "217" -a "$b" = "174" ]; then echo "ISP:telekom"; '
+    'elif [ "$a" = "119" -a "$b" = "235" ]; then echo "ISP:telekom"; '
+    # Bridged router (192.168.x.x) — use traceroute to detect ISP
+    'elif [ "$a" = "192" -a "$b" = "168" ]; then '
+    '  ip route add 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
+    '  tr=$(traceroute -n -m 5 -q 1 -w 2 8.8.8.8 2>/dev/null); '
+    '  ip route del 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
+    # Look at hops 2..5 (hop 1 is the bridge itself). A Телеком network
+    # anywhere on the way wins; 10.x without Телеком means АГТС. Hops
+    # that stay silent prove nothing — many modems and ISP networks
+    # drop traceroute — so silence is "unknown", never "АГТС" (that
+    # rule mislabelled chaka-dom right after it moved to Телеком).
+    '  hops=$(echo "$tr" | tail -n +2 | sed -n "2,5p" | awk \'{print $2}\' | grep -v "^\\*$"); '
+    # 10.x behind a bridge is NOT АГТС-only: Телеком's new connections
+    # sit in 10.x too (chaka-dom: 192.168.31.1 -> 10.10.1.46). Only a
+    # 10.x gateway on the router itself (its own PPPoE) means АГТС.
+    '  if echo "$hops" | grep -qE "^(217\\.174|119\\.235)\\."; then echo "ISP:telekom"; '
+    '  elif echo "$hops" | grep -qE "^10\\."; then '
+    '    echo "ISP:unknown:$(echo "$hops" | grep -E "^10\\." | head -1) (10.x — АГТС или Телеком)"; '
+    '  elif [ -z "$hops" ]; then echo "ISP:unknown:traceroute_silent"; '
+    '  else echo "ISP:unknown:$(echo $hops | cut -d" " -f1)"; fi; '
+    'elif [ "$a" = "172" ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] 2>/dev/null; then '
+    '  echo "ISP:unknown:$gw"; '
+    'elif [ -n "$gw" ]; then echo "ISP:unknown:$gw"; '
+    'else echo "ISP:unknown:no_gw"; fi'
+)
+
+
+def router_autotag_isp(cn: str) -> str:
+    """Blocking. ISP mode, router with no ISP tag and no group: read its WAN
+    gateway over SSH and set the tag, so deploy points it at its own ISP file
+    instead of the general one. Returns a one-line note for the report ('' if
+    nothing to do)."""
+    if not auto_ip_state.get("isp_mode"):
+        return ""
+    routers = load_routers()
+    r = routers.get(cn)
+    if r is None or r.get("isp") in ISP_LIST or ip_group_of(cn):
+        return ""
+    ok, out = router_ssh_exec(cn, ROUTER_ISP_GW_CMD)
+    m = re.search(r"ISP:(agts|telekom)\b", out or "")
+    if ok and m:
+        routers = load_routers()
+        if cn in routers:
+            routers[cn]["isp"] = m.group(1)
+            save_routers(routers)
+        return f"🏷 провайдер по шлюзу: {ISP_NAMES.get(m.group(1), m.group(1))} — тег поставлен"
+    info = ""
+    mu = re.search(r"ISP:unknown:?(.*)", out or "")
+    if mu and mu.group(1).strip():
+        info = f" ({mu.group(1).strip()[:60]})"
+    gen = ISP_NAMES.get(GENERAL_FOLLOWS_ISP, GENERAL_FOLLOWS_ISP)
+    return f"⚠️ провайдер не определён{info} — получит общий IP (= {gen}), поставьте тег или группу"
+
+
 async def ssh_isp_auto_gateway(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Auto-detect ISP by SSHing into routers and reading their WAN gateway."""
     q = update.callback_query
@@ -10502,44 +10578,7 @@ async def ssh_isp_auto_gateway(update: Update, context: ContextTypes.DEFAULT_TYP
     loop = asyncio.get_event_loop()
     # SSH into each router and detect ISP via gateway + traceroute for bridged
     # Output format: ISP:agts / ISP:telekom / ISP:unknown[:info]
-    gw_cmd = (
-        # Get default gateway and device from ip route
-        'gw=$(ip route 2>/dev/null | grep "^default" | head -1 | awk \'{print $3}\'); '
-        'dev=$(ip route 2>/dev/null | grep "^default" | head -1 | awk \'{print $5}\'); '
-        # Fallback to nvram if empty
-        '[ -z "$gw" -o "$gw" = "0.0.0.0" ] && gw=$(nvram get wan0_gateway 2>/dev/null); '
-        '[ -z "$dev" ] && dev=$(nvram get wan0_ifname_t 2>/dev/null); '
-        # Parse first two octets
-        'a=$(echo $gw | cut -d. -f1); '
-        'b=$(echo $gw | cut -d. -f2); '
-        # Direct detection by gateway
-        'if [ "$a" = "10" ]; then echo "ISP:agts"; '
-        'elif [ "$a" = "217" -a "$b" = "174" ]; then echo "ISP:telekom"; '
-        'elif [ "$a" = "119" -a "$b" = "235" ]; then echo "ISP:telekom"; '
-        # Bridged router (192.168.x.x) — use traceroute to detect ISP
-        'elif [ "$a" = "192" -a "$b" = "168" ]; then '
-        '  ip route add 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
-        '  tr=$(traceroute -n -m 5 -q 1 -w 2 8.8.8.8 2>/dev/null); '
-        '  ip route del 8.8.8.8/32 via $gw dev $dev 2>/dev/null; '
-        # Look at hops 2..5 (hop 1 is the bridge itself). A Телеком network
-        # anywhere on the way wins; 10.x without Телеком means АГТС. Hops
-        # that stay silent prove nothing — many modems and ISP networks
-        # drop traceroute — so silence is "unknown", never "АГТС" (that
-        # rule mislabelled chaka-dom right after it moved to Телеком).
-        '  hops=$(echo "$tr" | tail -n +2 | sed -n "2,5p" | awk \'{print $2}\' | grep -v "^\\*$"); '
-        # 10.x behind a bridge is NOT АГТС-only: Телеком's new connections
-        # sit in 10.x too (chaka-dom: 192.168.31.1 -> 10.10.1.46). Only a
-        # 10.x gateway on the router itself (its own PPPoE) means АГТС.
-        '  if echo "$hops" | grep -qE "^(217\\.174|119\\.235)\\."; then echo "ISP:telekom"; '
-        '  elif echo "$hops" | grep -qE "^10\\."; then '
-        '    echo "ISP:unknown:$(echo "$hops" | grep -E "^10\\." | head -1) (10.x — АГТС или Телеком)"; '
-        '  elif [ -z "$hops" ]; then echo "ISP:unknown:traceroute_silent"; '
-        '  else echo "ISP:unknown:$(echo $hops | cut -d" " -f1)"; fi; '
-        'elif [ "$a" = "172" ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] 2>/dev/null; then '
-        '  echo "ISP:unknown:$gw"; '
-        'elif [ -n "$gw" ]; then echo "ISP:unknown:$gw"; '
-        'else echo "ISP:unknown:no_gw"; fi'
-    )
+    gw_cmd = ROUTER_ISP_GW_CMD
     results = {}  # cn -> (ok, gateway_output)
     done = 0
     last_edit = 0
@@ -11707,15 +11746,11 @@ async def _cn_watch_check(app):
                 except Exception:
                     pass
                 if r and front_ip:
-                    isp_tag = r.get("isp", "")
-                    isp_vpn_files = {"agts": "current_vpn_ip_agts.txt", "telekom": "current_vpn_ip_telekom.txt"}
-                    isp_pptp_files = {"agts": "current_pptp_ip_agts.txt", "telekom": "current_pptp_ip_telekom.txt"}
-                    isp_sed = ""
-                    if isp_tag in isp_vpn_files:
-                        isp_sed = (
-                            f"sed -i 's|current_vpn_ip\\.txt|{isp_vpn_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-                            f"sed -i 's|current_pptp_ip\\.txt|{isp_pptp_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-                        )
+                    # No ISP tag and no group: tag it by WAN gateway first (ISP mode)
+                    try:
+                        tag_note = await asyncio.to_thread(router_autotag_isp, cn)
+                    except Exception:
+                        tag_note = ""
                     deploy_cmd = (
                         f'wget -q -O /tmp/us.sh http://{front_ip}/router/update_script.sh && '
                         f'[ "$(grep -c is_reserved_ipv4 /tmp/us.sh)" -ge 3 ] && '
@@ -11743,7 +11778,8 @@ async def _cn_watch_check(app):
                     try:
                         await app.bot.send_message(ADMIN_ID,
                             f"👁 <b>{cn}</b> появился онлайн!\n\n"
-                            f"📦 Авто-деплой: {result}",
+                            f"📦 Авто-деплой: {result}"
+                            + (f"\n{escape(tag_note)}" if tag_note else ""),
                             parse_mode="HTML")
                     except Exception:
                         pass
@@ -12824,16 +12860,8 @@ async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_ms
         msg = await msg_or_update.reply_text(
             f"📦 Заливаю скрипт на <b>{cn}</b> через <code>{front_ip}</code>...",
             parse_mode="HTML")
-    # ISP-specific SOURCE_URL substitution
-    isp_tag = r.get("isp", "")
-    isp_vpn_files = {"agts": "current_vpn_ip_agts.txt", "telekom": "current_vpn_ip_telekom.txt"}
-    isp_pptp_files = {"agts": "current_pptp_ip_agts.txt", "telekom": "current_pptp_ip_telekom.txt"}
-    isp_sed = ""
-    if isp_tag in isp_vpn_files:
-        isp_sed = (
-            f"sed -i 's|current_vpn_ip\\.txt|{isp_vpn_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-            f"sed -i 's|current_pptp_ip\\.txt|{isp_pptp_files[isp_tag]}|g' /etc/storage/update_script.sh ; "
-        )
+    # No ISP tag and no group: tag it by WAN gateway first (ISP mode)
+    tag_note = await asyncio.to_thread(router_autotag_isp, cn)
     # Build the full deploy command (heal first, then deploy)
     deploy_cmd = (
         f'cat /dev/null > /etc/storage/started_script.sh ; '
@@ -12867,8 +12895,9 @@ async def _do_ssh_deploy(msg_or_update, context, cn: str, front_ip: str, edit_ms
     ok, out = router_ssh_exec(cn, deploy_cmd)
     short = out.strip()[:3000] if out else "—"
     icon = "✅" if ok and "DEPLOY OK" in out else "❌"
+    note = f"\n{escape(tag_note)}" if tag_note else ""
     await msg.edit_text(
-        f"{icon} <b>Деплой на {cn}</b>:\n<pre>{escape(short)}</pre>",
+        f"{icon} <b>Деплой на {cn}</b>:{note}\n<pre>{escape(short[:2800])}</pre>",
         parse_mode="HTML")
 
 async def ssh_deploy_receive_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -14348,6 +14377,17 @@ HELP_TEXT = f"""
   Полная изоляция: замена АГТС не трогает
   файл Телеком и наоборот.
 
+  Общий IP в режиме ISP = IP АГТС: его берут
+  роутеры без тега и без группы, и он меняется
+  вместе с АГТС (раньше его никто не проверял,
+  и там мог висеть давно мёртвый адрес).
+  В меню: «🏷 Без тега и группы» — кого ещё
+  распределить; ⚠️ если общий IP не в пуле.
+  Деплой роутера без тега и группы сначала
+  определяет провайдера по шлюзу WAN и ставит
+  тег сам; не вышло — роутер получит общий
+  IP (= АГТС), в отчёте будет предупреждение.
+
   🏢📡 Тег «АГТС+Телеком» — для IP, который
   работает без шейпинга у обоих провайдеров.
   Такой IP доступен как запасной обоим, и при
@@ -14748,6 +14788,30 @@ async def cmd_backup_restore_apply(update: Update, context: ContextTypes.DEFAULT
 #  AUTO IP — background monitor
 # =====================================================================
 
+GENERAL_FOLLOWS_ISP = "agts"   # ISP mode: routers without tag/group get this ISP's IP
+
+
+def _sync_general_ip() -> str:
+    """ISP mode: the general file (pulled by routers with no ISP tag and no
+    group) must not rot — Auto IP never watches it, and a new untagged router
+    once landed on a long-dead address from it. Keep it equal to the
+    GENERAL_FOLLOWS_ISP IP. Returns the new IP if it was changed, else ''."""
+    if not auto_ip_state.get("isp_mode"):
+        return ""
+    target = _get_current_isp_ip(GENERAL_FOLLOWS_ISP)
+    if not target:
+        return ""
+    changed = ""
+    old = rr_read_file(RR_IP_FILE, "").strip()
+    if old != target:
+        rr_write_file(RR_IP_FILE, target + "\n")
+        rr_append_history(f"GENERAL: {old or '—'} -> {target} (следует за {GENERAL_FOLLOWS_ISP.upper()})")
+        changed = target
+    if auto_ip_state.get("pptp") and rr_read_file(RR_PPTP_IP_FILE, "").strip() != target:
+        rr_write_file(RR_PPTP_IP_FILE, target + "\n")
+    return changed
+
+
 def _apply_isp_ip(isp: str, ip: str):
     """Point one ISP at `ip`: its VPN file, its PPTP file and the saved state."""
     _set_current_isp_ip(isp, ip)
@@ -14759,6 +14823,8 @@ def _apply_isp_ip(isp: str, ip: str):
     if pptp_file and auto_ip_state.get("pptp"):
         rr_write_file(pptp_file, ip + "\n")
     _save_auto_ip_state(auto_ip_state)
+    if isp == GENERAL_FOLLOWS_ISP:
+        _sync_general_ip()
 
 
 def _replace_isp_current(old_ip: str, new_ip: str):
@@ -14959,6 +15025,10 @@ async def auto_ip_monitor(app):
                 await _cn_watch_check(app)
             except Exception as e:
                 print(f"[cn_watch] error: {e}")
+            try:
+                _sync_general_ip()
+            except Exception as e:
+                print(f"[auto_ip] general sync error: {e}")
             if not auto_ip_state.get("ovpn") and not auto_ip_state.get("pptp"):
                 continue
 
