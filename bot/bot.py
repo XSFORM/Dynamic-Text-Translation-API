@@ -7155,6 +7155,7 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "port_scan_off.txt": RR_PORT_SCAN_FLAG,
         "aws_accounts.json": AWS_ACCOUNTS_FILE,
         "aws_blacklist.json": AWS_BL_FILE,
+        "aws_settings.json": AWS_SETTINGS_FILE,
     }
 
     tmp_path = None
@@ -7897,6 +7898,10 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aws_add_receive(update, context); return
     if context.user_data.get('await_aws_regions'):
         await aws_account_regions_receive(update, context); return
+    if context.user_data.get('await_aws_rootpw'):
+        await aws_rootpw_receive(update, context); return
+    if context.user_data.get('await_aws_new_label'):
+        await aws_new_label_receive(update, context); return
     if context.user_data.get('await_aws_bl_add'):
         await aws_bl_add_receive(update, context); return
     if context.user_data.get('await_aws_bl_del'):
@@ -9433,6 +9438,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_account_delete(update, context, data[len('aws_acc_delyes:'):], True)
     elif data.startswith('aws_acc_del:'):
         await aws_account_delete(update, context, data[len('aws_acc_del:'):], False)
+    elif data == 'aws_rootpw':
+        await aws_rootpw_start(update, context)
+    elif data == 'aws_new':
+        await aws_new_step(update, context, "start")
+    elif data.startswith('aws_new_acc:'):
+        await aws_new_step(update, context, "acc", data[len('aws_new_acc:'):])
+    elif data.startswith('aws_new_reg:'):
+        await aws_new_step(update, context, "reg", data[len('aws_new_reg:'):])
+    elif data.startswith('aws_new_b:'):
+        await aws_new_step(update, context, "bundle", data[len('aws_new_b:'):])
+    elif data.startswith('aws_new_t:'):
+        await aws_new_step(update, context, "setup", data[len('aws_new_t:'):])
+    elif data.startswith('aws_new_tpl:'):
+        await aws_new_step(update, context, "tpl", data[len('aws_new_tpl:'):])
+    elif data == 'aws_new_go':
+        asyncio.create_task(aws_new_run(update, context))
+    elif data == 'aws_del':
+        await aws_del_menu(update, context)
+    elif data.startswith('aws_del_s:'):
+        await aws_del_confirm(update, context, data[len('aws_del_s:'):])
+    elif data.startswith('aws_del_yes:'):
+        asyncio.create_task(aws_del_run(update, context, data[len('aws_del_yes:'):]))
     elif data == 'aws_auto_toggle':
         await aws_toggle_autoswap(update, context)
     elif data == 'aws_swap':
@@ -13071,14 +13098,15 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "port_scan_off.txt": RR_PORT_SCAN_FLAG,
                 "aws_accounts.json": AWS_ACCOUNTS_FILE,
                 "aws_blacklist.json": AWS_BL_FILE,
+                "aws_settings.json": AWS_SETTINGS_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
                 if os.path.exists(src):
                     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                     shutil.copy2(src, dest_path)
-                    if arcname == "aws_accounts.json":
-                        os.chmod(dest_path, 0o600)   # holds AWS secret keys
+                    if arcname in ("aws_accounts.json", "aws_settings.json"):
+                        os.chmod(dest_path, 0o600)   # AWS secret keys / root password
                     restored.append(arcname)
 
             # Regenerate checksums/signatures for restored files
@@ -14521,6 +14549,23 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   свои неприкреплённые IP (rr-ip-…); IP,
   купленные вручную, не трогает.
 
+🔑 Пароль root — общий пароль для НОВЫХ
+  серверов (сообщение удаляется из чата).
+  Смена действует только на создаваемые после.
+➕ Создать сервер — аккаунт → регион →
+  тариф → «Полная настройка» (GOST / iptables
+  / без) и шаблон → название. Дальше сам:
+  сервер с входом root по паролю (без ключа:
+  пароль хэшем в скрипте первого запуска) →
+  все порты открыты → статический IP (не из
+  чёрного списка) → ждёт вход по root → GOST
+  + «Авто IP» (👥 Запас для групп, ☁️) →
+  IP уже заблокирован — сразу меняет →
+  «Полная настройка» по шаблону.
+🗑 Удалить сервер — удаляет сервер в AWS
+  навсегда, освобождает IP, убирает из
+  «Авто IP» и GOST. Сервер в работе
+  (провайдер / группа) удалить нельзя.
 🔁 Заменить IP сервера — вручную, с ходом
   замены в сообщении. Старый IP в чёрный
   список не попадает.
@@ -15828,7 +15873,8 @@ def aws_settings() -> dict:
 
 
 def aws_save_settings(d: dict):
-    atomic_write(AWS_SETTINGS_FILE, json.dumps(d, ensure_ascii=False))
+    # holds the root password for new servers
+    atomic_write(AWS_SETTINGS_FILE, json.dumps(d, ensure_ascii=False), mode=0o600)
 
 
 def _aws_key(link: dict) -> tuple:
@@ -16111,6 +16157,211 @@ async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: s
                          reply_markup=_aws_back_kb())
 
 
+async def aws_rootpw_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_aws_rootpw'] = True
+    cur = aws_root_password()
+    state = f"сейчас задан ({len(cur)} симв.)" if cur else "сейчас НЕ задан"
+    await safe_edit_text(q, context,
+        f"🔑 <b>Пароль root для новых серверов</b> — {state}.\n\n"
+        f"Пришлите новый пароль (8–64 символа, без пробелов). Сообщение будет сразу удалено.\n"
+        f"Действует только для серверов, созданных после смены.",
+        parse_mode="HTML", reply_markup=_aws_back_kb("aws_menu", "❌ Отмена"))
+
+
+async def aws_rootpw_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_aws_rootpw', None)
+    pw = (update.message.text or "").strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if not (8 <= len(pw) <= 64) or any(ch.isspace() for ch in pw):
+        context.user_data['await_aws_rootpw'] = True
+        await update.message.reply_text("Сообщение удалено. Нужно 8–64 символа без пробелов. Ещё раз:",
+                                        reply_markup=_aws_back_kb("aws_menu", "❌ Отмена"))
+        return
+    d = aws_settings()
+    d["root_password"] = pw
+    aws_save_settings(d)
+    await update.message.reply_text("✅ Сообщение удалено, пароль root для новых серверов сохранён.",
+                                    reply_markup=_aws_back_kb())
+
+
+def _aws_new_summary(n: dict) -> str:
+    acc = aws_account(n.get("acc", "")) or {}
+    b = next((x for x in AWS_BUNDLES if x[0] == n.get("bundle")), (None, None, "?"))
+    setup = {"gost": "🌐 GOST", "ipt": "🔀 iptables", "none": "без настройки"}.get(n.get("setup"), "?")
+    if n.get("setup") in ("gost", "ipt") and n.get("tpl", -1) >= 0:
+        tpls = load_gost_templates() if n["setup"] == "gost" else load_fwd_templates()
+        if n["tpl"] < len(tpls):
+            setup += f" · шаблон «{escape(tpls[n['tpl']].get('name', ''))}»"
+    return (f"Аккаунт: <b>{escape(acc.get('note', '?'))}</b>\nРегион: <code>{n.get('region', '?')}</code>\n"
+            f"Тариф: {b[2]}\nНастройка: {setup}" +
+            (f"\nНазвание: <b>{escape(n['label'])}</b>" if n.get("label") else ""))
+
+
+async def aws_new_step(update: Update, context: ContextTypes.DEFAULT_TYPE, step: str, value: str = ""):
+    """Create-server wizard: acc -> region -> bundle -> setup -> [template] -> label -> confirm."""
+    q = update.callback_query
+    cancel = [InlineKeyboardButton("❌ Отмена", callback_data="aws_menu")]
+    n = context.user_data.setdefault('aws_new', {})
+    if step == "start":
+        context.user_data['aws_new'] = n = {}
+        if _aws_boto3() is None:
+            await aws_menu(update, context, "⚠️ Сначала установите boto3.")
+            return
+        if not aws_root_password():
+            await aws_menu(update, context, "⚠️ Сначала задайте «🔑 Пароль root для новых серверов».")
+            return
+        accounts = load_aws_accounts()
+        if not accounts:
+            await aws_menu(update, context, "Нет аккаунтов — добавьте хотя бы один.")
+            return
+        kb = [[InlineKeyboardButton(f"{aws_acc_mark(a['id'])} {a.get('note', a['id'])}",
+                                    callback_data=f"aws_new_acc:{a['id']}")] for a in accounts]
+        await safe_edit_text(q, context, "➕ <b>Новый сервер</b>\n\nШаг 1/5. Аккаунт:", parse_mode="HTML",
+                             reply_markup=InlineKeyboardMarkup(kb + [cancel]))
+        return
+    if step == "acc":
+        acc = aws_account(value)
+        if not acc:
+            await aws_new_step(update, context, "start")
+            return
+        n["acc"] = value
+        mine = acc.get("regions") or [AWS_DEFAULT_REGION]
+        rest = [r for r in AWS_LS_REGIONS if r not in mine]
+        kb = [[InlineKeyboardButton(f"⭐ {r}", callback_data=f"aws_new_reg:{r}")] for r in mine]
+        row = []
+        for r in rest:
+            row.append(InlineKeyboardButton(r, callback_data=f"aws_new_reg:{r}"))
+            if len(row) == 3:
+                kb.append(row); row = []
+        if row:
+            kb.append(row)
+        await safe_edit_text(q, context, _aws_new_summary(n) + "\n\nШаг 2/5. Регион (⭐ — где уже есть серверы):",
+                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb + [cancel]))
+        return
+    if step == "reg":
+        n["region"] = value
+        kb = [[InlineKeyboardButton(label, callback_data=f"aws_new_b:{key}")] for key, _bid, label in AWS_BUNDLES]
+        await safe_edit_text(q, context, _aws_new_summary(n) + "\n\nШаг 3/5. Тариф:", parse_mode="HTML",
+                             reply_markup=InlineKeyboardMarkup(kb + [cancel]))
+        return
+    if step == "bundle":
+        n["bundle"] = value
+        kb = [[InlineKeyboardButton("🌐 GOST", callback_data="aws_new_t:gost"),
+               InlineKeyboardButton("🔀 iptables", callback_data="aws_new_t:ipt")],
+              [InlineKeyboardButton("⏭ Без настройки", callback_data="aws_new_t:none")]]
+        await safe_edit_text(q, context, _aws_new_summary(n) + "\n\nШаг 4/5. «Полная настройка» после создания:",
+                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb + [cancel]))
+        return
+    if step in ("setup", "tpl"):
+        if step == "setup":
+            n["setup"], n["tpl"] = value, -1
+            if value in ("gost", "ipt"):
+                tpls = load_gost_templates() if value == "gost" else load_fwd_templates()
+                if len(tpls) > 1:
+                    kb = [[InlineKeyboardButton(f"📤 {t.get('name', f'Шаблон {i+1}')}",
+                                                callback_data=f"aws_new_tpl:{i}")] for i, t in enumerate(tpls)]
+                    await safe_edit_text(q, context, _aws_new_summary(n) + "\n\nШаблон:", parse_mode="HTML",
+                                         reply_markup=InlineKeyboardMarkup(kb + [cancel]))
+                    return
+                n["tpl"] = 0 if tpls else -1
+        else:
+            n["tpl"] = int(value) if value.isdigit() else -1
+        _clear_awaits(context)
+        context.user_data['await_aws_new_label'] = True
+        await safe_edit_text(q, context, _aws_new_summary(n) +
+                             "\n\nШаг 5/5. Пришлите название сервера, например <code>Hajjah gb3</code>:",
+                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup([cancel]))
+        return
+
+
+async def aws_new_label_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_aws_new_label', None)
+    n = context.user_data.get('aws_new') or {}
+    label = (update.message.text or "").strip()
+    if not label or len(label) > 40 or not n.get("bundle"):
+        context.user_data['await_aws_new_label'] = True
+        await update.message.reply_text("Название 1–40 символов. Ещё раз:",
+                                        reply_markup=_aws_back_kb("aws_menu", "❌ Отмена"))
+        return
+    n["label"] = label
+    await update.message.reply_text(
+        "➕ <b>Создать сервер?</b>\n\n" + _aws_new_summary(n) +
+        "\n\nРегистрация в GOST и «Авто IP» (👥 Запас для групп) — автоматически.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Создать", callback_data="aws_new_go")],
+                                           [InlineKeyboardButton("❌ Отмена", callback_data="aws_menu")]]))
+
+
+async def aws_new_run(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    n = context.user_data.pop('aws_new', None) or {}
+    if not all(n.get(k) for k in ("acc", "region", "bundle", "label")):
+        await aws_menu(update, context, "Мастер создания устарел — начните заново.")
+        return
+    log = [f"➕ <b>Новый сервер «{escape(n['label'])}»</b>"]
+
+    async def progress(line):
+        log.append(escape(line))
+        await safe_edit_text(q, context, "\n".join(log[-14:]), parse_mode="HTML")
+
+    await safe_edit_text(q, context, log[0], parse_mode="HTML")
+    res = await aws_create_server(n["acc"], n["region"], n["bundle"], n["label"],
+                                  n.get("setup", "none"), n.get("tpl", -1), progress, q.message)
+    head = (f"✅ <b>Сервер «{escape(n['label'])}» готов</b>: <code>{res['ip']}</code>" if res["ok"] else
+            f"⚠️ <b>Сервер «{escape(n['label'])}»</b>: {escape(res['error'])}")
+    await safe_edit_text(q, context, head + "\n\n" + "\n".join(log[1:][-12:]), parse_mode="HTML",
+                         reply_markup=_aws_back_kb())
+
+
+async def aws_del_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    kb = []
+    for i, e in enumerate(load_ip_pool()):
+        if e.get("aws"):
+            kb.append([InlineKeyboardButton(f"🗑 {e['ip']} ({e.get('label', '')})", callback_data=f"aws_del_s:{i}")])
+    kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
+    await safe_edit_text(q, context, "🗑 <b>Удалить сервер AWS</b>\nСервер будет удалён в Lightsail, его IP "
+                         "освобождён, запись убрана из «Авто IP» и GOST.", parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aws_del_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: str):
+    q = update.callback_query
+    e = _aws_pool_entry_by_index(idx)
+    if not e:
+        await aws_del_menu(update, context)
+        return
+    who = ip_in_use(e["ip"]) + (["идёт замена IP в AWS"] if aws_is_swapping(e["ip"]) else [])
+    label = escape(e.get("label", ""))
+    if who:
+        await safe_edit_text(q, context,
+            f"⛔ <code>{e['ip']}</code> ({label}) сейчас в работе: <b>{escape(', '.join(who))}</b>.\n"
+            f"Сначала переведите их на другой IP.", parse_mode="HTML", reply_markup=_aws_back_kb("aws_del", "◀️ Назад"))
+        return
+    acc = aws_account(e["aws"].get("account")) or {}
+    await safe_edit_text(q, context,
+        f"🗑 Удалить сервер <b>{label}</b> (<code>{e['ip']}</code>)?\n"
+        f"Аккаунт: {escape(acc.get('note', '?'))} · {escape(e['aws'].get('instance', ''))}\n\n"
+        f"⚠️ Сервер будет <b>удалён в AWS навсегда</b> вместе с диском, IP освобождён. Отменить нельзя.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🗑 Да, удалить навсегда", callback_data=f"aws_del_yes:{e['ip']}")],
+                                           [InlineKeyboardButton("◀️ Нет", callback_data="aws_del")]]))
+
+
+async def aws_del_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+    q = update.callback_query
+    await safe_edit_text(q, context, f"🗑 Удаляю сервер {ip}...")
+    res = await aws_delete_server(ip)
+    text = (f"✅ Сервер <code>{ip}</code> удалён в AWS, IP освобождён, записи в «Авто IP» и GOST убраны."
+            if res["ok"] else f"⚠️ Не удалено: {escape(res['error'])}")
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=_aws_back_kb())
+
+
 async def aws_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     try:
@@ -16308,6 +16559,274 @@ async def aws_account_watch(app):
         await asyncio.sleep(AWS_ACC_CHECK_S)
 
 
+# --- create / delete Lightsail servers ---
+AWS_BLUEPRINT = "ubuntu_22_04"
+AWS_BUNDLES = [            # (key, bundle_id, label)
+    ("nano", "nano_3_0", "nano — 512 МБ (~$5)"),
+    ("micro", "micro_3_0", "micro — 1 ГБ (~$7)"),
+    ("small", "small_3_0", "small — 2 ГБ (~$12)"),
+    ("medium", "medium_3_0", "medium — 4 ГБ (~$24)"),
+]
+AWS_OWN_INSTANCE_PREFIX = "rr-"
+AWS_CREATE_SSH_WAIT_S = 420      # cloud-init + sshd restart can take a few minutes
+
+
+def aws_root_password() -> str:
+    return aws_settings().get("root_password", "")
+
+
+def _sha512_crypt(password: str) -> str:
+    """$6$… hash for chpasswd -e, so the plain password never goes to AWS."""
+    try:
+        import crypt as _crypt   # Python <= 3.12
+        h = _crypt.crypt(password, _crypt.mksalt(_crypt.METHOD_SHA512))
+        if h and h.startswith("$6$"):
+            return h
+    except Exception:
+        pass
+    r = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=password,
+                       capture_output=True, text=True, timeout=10)
+    h = (r.stdout or "").strip()
+    if r.returncode != 0 or not h.startswith("$6$"):
+        raise RuntimeError("не удалось получить хэш пароля (нет crypt и openssl)")
+    return h
+
+
+def aws_root_userdata(password: str) -> str:
+    """Launch script (cloud-init, runs as root on first boot): set root's
+    password from a hash and allow root login by password. The 00- drop-in
+    wins over Ubuntu's 60-cloudimg-settings.conf (first match counts)."""
+    h = _sha512_crypt(password)
+    if "'" in h:
+        raise RuntimeError("неожиданный символ в хэше пароля")
+    return (
+        "#!/bin/bash\n"
+        f"echo 'root:{h}' | chpasswd -e\n"
+        "mkdir -p /etc/ssh/sshd_config.d\n"
+        "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\nKbdInteractiveAuthentication yes\\n' "
+        "> /etc/ssh/sshd_config.d/00-root-password.conf\n"
+        "sed -i -E 's/^#?PermitRootLogin.*/PermitRootLogin yes/; "
+        "s/^#?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config\n"
+        "systemctl restart ssh 2>/dev/null || systemctl restart sshd\n"
+    )
+
+
+def aws_pick_zone(acc: dict, region: str) -> str:
+    try:
+        c = _ls_client(acc, region)
+        for r in c.get_regions(includeAvailabilityZones=True).get("regions", []):
+            if r.get("name") == region:
+                zones = [z["zoneName"] for z in r.get("availabilityZones", []) if z.get("state") == "available"]
+                if zones:
+                    return zones[0]
+    except Exception:
+        pass
+    return f"{region}a"
+
+
+def aws_create_instance(acc: dict, region: str, name: str, bundle_id: str, userdata: str, note: str) -> tuple:
+    try:
+        tags = [{"key": "ManagedBy", "value": "rr-bot"}]
+        clean = "".join(ch for ch in (note or "") if ch.isalnum() or ch in "+-=._:/@ ").strip()[:256]
+        if clean:
+            tags.append({"key": "Note", "value": clean})
+        _ls_client(acc, region).create_instances(
+            instanceNames=[name], availabilityZone=aws_pick_zone(acc, region),
+            blueprintId=AWS_BLUEPRINT, bundleId=bundle_id, userData=userdata, tags=tags)
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_get_instance_state(acc: dict, region: str, name: str) -> tuple:
+    """(ok, state | error)."""
+    try:
+        inst = _ls_client(acc, region).get_instance(instanceName=name)["instance"]
+        return True, (inst.get("state") or {}).get("name", "")
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_open_all_ports(acc: dict, region: str, name: str) -> tuple:
+    try:
+        _ls_client(acc, region).put_instance_public_ports(instanceName=name, portInfos=[{
+            "fromPort": 0, "toPort": 65535, "protocol": "all",
+            "cidrs": ["0.0.0.0/0"], "ipv6Cidrs": ["::/0"]}])
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+def aws_delete_instance(acc: dict, region: str, name: str) -> tuple:
+    try:
+        _ls_client(acc, region).delete_instance(instanceName=name, forceDeleteAddOns=True)
+        return True, ""
+    except Exception as e:
+        return False, _aws_err(e)
+
+
+async def aws_create_server(acc_id: str, region: str, bundle_key: str, label: str,
+                            setup: str = "none", tpl_idx: int = -1, progress=None, message=None) -> dict:
+    """Create a ready front: instance with root login by password -> all ports
+    open -> static IP (not blacklisted) attached -> wait for SSH by password
+    -> GOST record + pool entry («Запас для групп», ☁️) -> blocked IP swapped
+    at once -> optional «Полная настройка» (GOST / iptables template).
+    Returns {"ok", "ip", "instance", "error", "steps": [...]}."""
+    res = {"ok": False, "ip": "", "instance": "", "error": "", "steps": []}
+
+    async def say(line):
+        res["steps"].append(line)
+        if progress:
+            try:
+                await progress(line)
+            except Exception:
+                pass
+
+    acc = aws_account(acc_id)
+    pw = aws_root_password()
+    bundle = next((b for b in AWS_BUNDLES if b[0] == bundle_key), None)
+    if not acc or not pw or not bundle:
+        res["error"] = "нет аккаунта, пароля root или тарифа"
+        return res
+    try:
+        userdata = await asyncio.to_thread(aws_root_userdata, pw)
+    except Exception as e:
+        res["error"] = str(e)
+        return res
+    name = AWS_OWN_INSTANCE_PREFIX + os.urandom(4).hex()
+    res["instance"] = name
+
+    await say(f"🖥 Создаю сервер {name} ({bundle[2]}, {region})...")
+    ok, err = await asyncio.to_thread(aws_create_instance, acc, region, name, bundle[1], userdata, label)
+    if not ok:
+        res["error"] = f"AWS не создал сервер: {err}"
+        return res
+
+    deadline = time.time() + 300
+    while True:
+        ok, state = await asyncio.to_thread(aws_get_instance_state, acc, region, name)
+        if ok and state == "running":
+            break
+        if time.time() > deadline:
+            res["error"] = f"сервер не запустился за 5 мин (состояние: {state})"
+            return res
+        await asyncio.sleep(8)
+    await say("✅ Сервер запущен, открываю порты...")
+    await asyncio.to_thread(aws_open_all_ports, acc, region, name)
+
+    ip, sname = "", ""
+    for _ in range(6):
+        cand = AWS_OWN_IP_PREFIX + os.urandom(4).hex()
+        ok, got = await asyncio.to_thread(aws_allocate_static_ip, acc, region, cand)
+        if not ok:
+            res["error"] = f"не удалось заказать IP: {got}"
+            return res
+        hit = bl_hit(got)
+        if hit:
+            await say(f"🚫 {got} — {hit}, беру другой")
+            await asyncio.to_thread(aws_release_static_ip, acc, region, cand)
+            continue
+        ok, err = await asyncio.to_thread(aws_attach_static_ip, acc, region, cand, name)
+        if not ok:
+            await asyncio.to_thread(aws_release_static_ip, acc, region, cand)
+            res["error"] = f"не удалось привязать IP: {err}"
+            return res
+        ip, sname = got, cand
+        break
+    if not ip:
+        res["error"] = "AWS выдаёт только IP из чёрного списка"
+        return res
+    res["ip"] = ip
+    await say(f"🌐 IP {ip} привязан, жду вход по root (до {AWS_CREATE_SSH_WAIT_S // 60} мин)...")
+
+    status = "front_down"
+    deadline = time.time() + AWS_CREATE_SSH_WAIT_S
+    while time.time() < deadline:
+        await asyncio.sleep(20)
+        status, _ = await asyncio.to_thread(check_front_status, ip, "root", pw)
+        if status != "front_down":
+            break
+    if status == "front_down":
+        res["error"] = (f"сервер {ip} не пускает по root/паролю. Он создан — проверьте вручную "
+                        f"или удалите через «🗑 Удалить сервер».")
+    # register it even if SSH is late: the server and its IP exist and cost money
+    servers = load_gost_servers()
+    if ip not in servers:
+        servers[ip] = {"ssh_user": "root", "ssh_pass": pw, "label": label, "rules": []}
+        save_gost_servers(servers)
+    pool = load_ip_pool()
+    if not any(e["ip"] == ip for e in pool):
+        pool.append({"ip": ip, "ssh_user": "root", "ssh_pass": pw, "label": label, "isp": "grp",
+                     "aws": {"account": acc_id, "region": region, "instance": name, "static_ip_name": sname}})
+        save_ip_pool(pool)
+    rr_append_history(f"AWS: создан сервер {label} {ip} ({name})")
+    if status == "front_down":
+        return res
+    await say("🔑 Вход по root работает. Добавлен в GOST и «Авто IP» (👥 Запас для групп, ☁️).")
+
+    if status == "blocked":
+        await say(f"🔴 {ip} уже заблокирован у TM — меняю...")
+        bl_add(ip, "blocked", label)
+        sw = await aws_swap_ip(ip, "manual", progress)
+        if not sw["ok"]:
+            res["error"] = f"рабочий IP не найден: {sw['error']}"
+            res["ip"] = sw["new_ip"]
+            return res
+        ip = res["ip"] = sw["new_ip"]
+        await say(f"✅ Новый рабочий IP: {ip}")
+
+    res["ok"] = True
+    if setup in ("gost", "ipt") and message is not None:
+        await say("🚀 Полная настройка...")
+        srv = load_gost_servers().get(ip)
+        templates = load_gost_templates() if setup == "gost" else load_fwd_templates()
+        if not templates:
+            await say("⚠️ Нет шаблонов — настройте сервер вручную в «GOST серверах».")
+        elif srv:
+            tpl = templates[tpl_idx] if 0 <= tpl_idx < len(templates) else templates[0]
+            if setup == "gost":
+                await _wiz_full_gost_auto(message, ip, srv, tpl)
+            else:
+                await _wiz_full_ipt_auto(message, ip, srv, tpl)
+    return res
+
+
+async def aws_delete_server(ip: str) -> dict:
+    """Delete the Lightsail instance behind pool IP `ip`, release its static
+    IP, drop it from the pool and GOST. Refused while something is on it."""
+    res = {"ok": False, "error": ""}
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e or not e.get("aws"):
+        res["error"] = "IP не привязан к AWS"
+        return res
+    who = ip_in_use(ip) + (["идёт замена IP в AWS"] if aws_is_swapping(ip) else [])
+    if who:
+        res["error"] = "сейчас в работе: " + ", ".join(who)
+        return res
+    link = e["aws"]
+    acc = aws_account(link.get("account"))
+    if not acc:
+        res["error"] = "аккаунт AWS не найден в боте"
+        return res
+    region, name = link["region"], link["instance"]
+    ok, statics = await asyncio.to_thread(aws_list_static_ips, acc, region)
+    mine = [s for s in statics if s["attached_to"] == name] if ok else []
+    for s in mine:
+        await asyncio.to_thread(aws_detach_static_ip, acc, region, s["name"])
+    ok, err = await asyncio.to_thread(aws_delete_instance, acc, region, name)
+    if not ok and "NotFound" not in err and "DoesNotExist" not in err:
+        for s in mine:   # instance stays: give it its IP back
+            await asyncio.to_thread(aws_attach_static_ip, acc, region, s["name"], name)
+        res["error"] = f"AWS не удалил сервер: {err}"
+        return res
+    for s in mine:
+        await asyncio.to_thread(aws_release_static_ip, acc, region, s["name"])
+    pool_remove_ip(ip, with_gost=True)
+    rr_append_history(f"AWS: удалён сервер {e.get('label', '')} {ip} ({name})")
+    res["ok"] = True
+    return res
+
+
 # --- UI ---
 
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
@@ -16339,6 +16858,10 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
                InlineKeyboardButton("📋 Аккаунты", callback_data="aws_accs")])
     kb.append([InlineKeyboardButton("🔴 Выключить автозамену" if auto_on else "🟢 Включить автозамену",
                                     callback_data="aws_auto_toggle")])
+    kb.append([InlineKeyboardButton("➕ Создать сервер", callback_data="aws_new"),
+               InlineKeyboardButton("🗑 Удалить сервер", callback_data="aws_del")])
+    kb.append([InlineKeyboardButton("🔑 Пароль root " + ("✅" if aws_root_password() else "❌"),
+                                    callback_data="aws_rootpw")])
     kb.append([InlineKeyboardButton("🔁 Заменить IP сервера", callback_data="aws_swap"),
                InlineKeyboardButton("📜 Журнал замен", callback_data="aws_log")])
     bl_total = sum(len(v) for v in _bl_load().values())
