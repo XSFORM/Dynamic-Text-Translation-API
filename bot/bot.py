@@ -9586,6 +9586,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await gost_edit_creds_start(update, context, data[len('gost_editcreds:'):])
     elif data.startswith('gost_del:'):
         await gost_delete(update, context, data[len('gost_del:'):])
+    elif data.startswith('gost_delyes:'):
+        mode, ip = data[len('gost_delyes:'):].split(':', 1)
+        await gost_delete(update, context, ip, mode if mode in ("all", "gost") else "")
     elif data == 'gost_select_install':
         await _gost_select_server(update, context, 'gost_install', "⚙️ <b>Установить GOST</b>\nВыберите сервер:")
     elif data.startswith('gost_install:'):
@@ -18917,18 +18920,52 @@ async def gost_edit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Сервер <code>{ip}</code> обновлён.", parse_mode="HTML")
 
 
-async def gost_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+async def gost_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str, mode: str = ""):
+    """mode "" = ask; "all" = GOST + Auto IP pool; "gost" = GOST only.
+    The pool part is refused while something is pointed at the IP (ISP,
+    group, general, AWS swap) — same rule as «Удалить IP» in Auto IP."""
     q = update.callback_query
     await q.answer()
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]])
     servers = load_gost_servers()
-    removed = servers.pop(ip, None)
-    if removed:
-        save_gost_servers(servers)
-        await safe_edit_text(q, context, f"🗑️ Удалён: <code>{ip}</code>", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
-    else:
-        await safe_edit_text(q, context, "Сервер не найден.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
+    if ip not in servers:
+        await safe_edit_text(q, context, "Сервер не найден.", reply_markup=back)
+        return
+    label = escape(servers[ip].get("label", ""))
+    in_pool = any(e["ip"] == ip for e in load_ip_pool())
+    who = ip_in_use(ip) if in_pool else []
+    if in_pool and aws_is_swapping(ip):
+        who.append("идёт замена IP в AWS")
+    if not mode:
+        lines = [f"🗑️ Удалить <code>{ip}</code> ({label}) из «GOST серверов»?"]
+        kb = []
+        if in_pool and not who:
+            lines.append("Этот IP есть и в «Авто IP» — удалить и там?")
+            kb.append([InlineKeyboardButton("🗑️ Из GOST и Авто IP", callback_data=f"gost_delyes:all:{ip}")])
+        elif in_pool:
+            lines.append(f"⚠️ В «Авто IP» он сейчас в работе (<b>{escape(', '.join(who))}</b>) — "
+                         f"оттуда удалить нельзя, только из GOST.")
+        kb.append([InlineKeyboardButton("🗑️ Только из GOST" if in_pool else "🗑️ Удалить",
+                                        callback_data=f"gost_delyes:gost:{ip}")])
+        kb.append([InlineKeyboardButton("◀️ Нет", callback_data='gost_menu')])
+        await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                             reply_markup=InlineKeyboardMarkup(kb))
+        return
+    if mode == "all" and in_pool:
+        if who:
+            await safe_edit_text(q, context,
+                f"⛔ <code>{ip}</code> в «Авто IP» сейчас в работе: <b>{escape(', '.join(who))}</b>. "
+                f"Ничего не удалено.", parse_mode="HTML", reply_markup=back)
+            return
+        pool_remove_ip(ip, with_gost=True)
+        await safe_edit_text(q, context, f"🗑️ <code>{ip}</code> ({label}) удалён из GOST и Авто IP.",
+                             parse_mode="HTML", reply_markup=back)
+        return
+    servers.pop(ip, None)
+    save_gost_servers(servers)
+    rr_append_history(f"GOST: {ip} удалён вручную")
+    await safe_edit_text(q, context, f"🗑️ <code>{ip}</code> ({label}) удалён из GOST.",
+                         parse_mode="HTML", reply_markup=back)
 
 
 def _gost_server_selector(servers: Dict, action: str, back: str = 'gost_menu') -> InlineKeyboardMarkup:
