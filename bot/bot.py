@@ -9399,6 +9399,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('aip_del:'):
         ip = data[len('aip_del:'):]
         await auto_ip_remove_apply(update, context, ip)
+    elif data.startswith('aip_delyes:'):
+        mode, ip = data[len('aip_delyes:'):].split(':', 1)
+        await auto_ip_remove_apply(update, context, ip, mode if mode in ("all", "pool") else "")
     elif data == 'aip_reorder':
         await auto_ip_reorder_menu(update, context)
     elif data == 'aip_ping':
@@ -18046,15 +18049,64 @@ async def auto_ip_remove_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
     await safe_edit_text(q, context, "Выберите IP для удаления:",
                          reply_markup=InlineKeyboardMarkup(kb))
 
-async def auto_ip_remove_apply(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+def pool_remove_ip(ip: str, with_gost: bool) -> bool:
+    """Drop `ip` from the Auto IP pool (and its GOST record if asked).
+    Callers check ip_in_use() first. Returns False if it was not in the pool."""
+    pool = load_ip_pool()
+    if not any(e["ip"] == ip for e in pool):
+        return False
+    save_ip_pool([e for e in pool if e["ip"] != ip])
+    if with_gost:
+        servers = load_gost_servers()
+        if ip in servers:
+            servers.pop(ip)
+            save_gost_servers(servers)
+    rr_append_history(f"POOL: {ip} удалён вручную" + (" (и из GOST)" if with_gost else ""))
+    return True
+
+
+async def auto_ip_remove_apply(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str,
+                               mode: str = ""):
+    """mode "" = ask; "all" = pool + GOST; "pool" = pool only.
+    An IP something is pointed at (ISP, group, general) is never removed:
+    Auto IP would stop watching an address routers still pull."""
     q = update.callback_query
     await q.answer()
-    pool = load_ip_pool()
-    pool = [e for e in pool if e["ip"] != ip]
-    save_ip_pool(pool)
-    await safe_edit_text(q, context, f"\U0001f5d1 Удалён: <code>{ip}</code>", parse_mode="HTML",
-                         reply_markup=InlineKeyboardMarkup(
-                             [[InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')]]))
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='aip_remove')]])
+    entry = next((e for e in load_ip_pool() if e["ip"] == ip), None)
+    if not entry:
+        await safe_edit_text(q, context, f"<code>{ip}</code> уже нет в пуле.", parse_mode="HTML",
+                             reply_markup=back)
+        return
+    label = escape(entry.get("label", ""))
+    who = ip_in_use(ip)
+    if aws_is_swapping(ip):
+        who.append("идёт замена IP в AWS")
+    if who:
+        await safe_edit_text(q, context,
+            f"⛔ <code>{ip}</code> ({label}) сейчас в работе: <b>{escape(', '.join(who))}</b>.\n\n"
+            f"Сначала переведите их на другой IP, потом удаляйте.",
+            parse_mode="HTML", reply_markup=back)
+        return
+    in_gost = ip in load_gost_servers()
+    if not mode:
+        kb = []
+        if in_gost:
+            kb.append([InlineKeyboardButton("🗑 Из Авто IP и GOST", callback_data=f"aip_delyes:all:{ip}")])
+        kb.append([InlineKeyboardButton("🗑 Только из Авто IP" if in_gost else "🗑 Удалить",
+                                        callback_data=f"aip_delyes:pool:{ip}")])
+        kb.append([InlineKeyboardButton("◀️ Нет", callback_data='aip_remove')])
+        extra = ("\nЕсть запись в «GOST серверах» — удалить и её?" if in_gost else "")
+        if entry.get("aws"):
+            extra += "\n☁️ Сервер в AWS не удаляется."
+        await safe_edit_text(q, context, f"🗑 Удалить <code>{ip}</code> ({label}) из пула?{extra}",
+                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    with_gost = mode == "all"
+    pool_remove_ip(ip, with_gost)
+    where = "из Авто IP и GOST" if with_gost else "из Авто IP"
+    await safe_edit_text(q, context, f"\U0001f5d1 <code>{ip}</code> ({label}) удалён {where}.",
+                         parse_mode="HTML", reply_markup=back)
 
 async def auto_ip_reorder_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
