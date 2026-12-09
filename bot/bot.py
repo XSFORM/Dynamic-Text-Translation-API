@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.6"
+BOT_VERSION = "HYBRID OVPN+RR v2.7"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -11228,6 +11228,49 @@ async def ssh_speed_multi_select(update: Update, context: ContextTypes.DEFAULT_T
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
+async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None) -> dict:
+    """One timed speed measurement — the same method as «📶 Спидтест → по времени».
+    OpenVPN routers: the backend pushes a UDP stream of SPEED_UDP_MBPS into the
+    tunnel and the router counts what arrived over SPEED_SECONDS. PPTP / no
+    tunnel IP: the router pulls over TCP for the same time.
+    Returns {"ok", "mbps", "cpu", "reason", "udp"}."""
+    udp_cmd = udp_cmd or _speed_udp_cmd(SPEED_SECONDS)
+    r_ = load_routers().get(cn, {})
+    vpn_ip = get_router_ip(cn) if r_.get("vpn_type") != "pptp" else ""
+    if not vpn_ip and tcp_cmd is None:
+        if not _ensure_speedtest_big():
+            return {"ok": False, "mbps": None, "cpu": None, "reason": "нет тестового файла", "udp": False}
+        tcp_cmd = _speed_timed_cmd(f"http://{_backend_vpn_ip()}/speedtest_big.bin", SPEED_SECONDS)
+    stop = threading.Event()
+    blaster = None
+    if vpn_ip:
+        blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SPEED_UDP_MBPS, stop))
+    try:
+        ok, out = await asyncio.wait_for(
+            asyncio.to_thread(router_ssh_exec, cn, udp_cmd if vpn_ip else tcp_cmd,
+                              SPEED_SECONDS + SPEED_WARMUP + 20),
+            timeout=SPEED_SECONDS + SPEED_WARMUP + 30)
+    except asyncio.TimeoutError:
+        ok, out = False, "таймаут"
+    except Exception as e:
+        ok, out = False, str(e)[:80]
+    finally:
+        stop.set()
+        if blaster:
+            try:
+                await blaster
+            except Exception:
+                pass
+    if ok:
+        mbps, _txt = _parse_speed(out)
+        return {"ok": True, "mbps": mbps, "cpu": _parse_cpu_busy(out), "reason": "", "udp": bool(vpn_ip)}
+    low = (out or "").lower()
+    reason = ("таймаут" if "таймаут" in low or "timeout" in low
+              else "авторизация" if "авториз" in low
+              else "не отвечает")
+    return {"ok": False, "mbps": None, "cpu": None, "reason": reason, "udp": bool(vpn_ip)}
+
+
 async def _do_speedtest_timed(q_or_msg, context, targets: list):
     """Timed speed test: the router pulls for a fixed number of seconds.
 
@@ -11273,40 +11316,13 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
                 parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
-        # OpenVPN routers: UDP push from the backend (accurate). PPTP or no
-        # tunnel IP: fall back to the router pulling over TCP.
-        r_ = routers_now.get(cn, {})
-        vpn_ip = get_router_ip(cn) if r_.get("vpn_type") != "pptp" else ""
-        stop = threading.Event()
-        blaster = None
-        if vpn_ip:
-            blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SPEED_UDP_MBPS, stop))
+        res = await router_speed_measure(cn, udp_cmd, cmd)
+        if res["udp"]:
             used_udp.add(cn)
-        try:
-            ok, out = await asyncio.wait_for(
-                asyncio.to_thread(router_ssh_exec, cn, udp_cmd if vpn_ip else cmd,
-                                  SPEED_SECONDS + SPEED_WARMUP + 20),
-                timeout=SPEED_SECONDS + SPEED_WARMUP + 30)
-        except asyncio.TimeoutError:
-            ok, out = False, "таймаут"
-        except Exception as e:
-            ok, out = False, str(e)[:80]
-        finally:
-            stop.set()
-            if blaster:
-                try:
-                    await blaster
-                except Exception:
-                    pass
-        if ok:
-            mbps, _txt = _parse_speed(out)
-            rows.append((cn, mbps, "", _parse_cpu_busy(out)))
+        if res["ok"]:
+            rows.append((cn, res["mbps"], "", res["cpu"]))
         else:
-            low = (out or "").lower()
-            reason = ("таймаут" if "таймаут" in low or "timeout" in low
-                      else "авторизация" if "авториз" in low
-                      else "не отвечает")
-            rows.append((cn, None, reason, None))
+            rows.append((cn, None, res["reason"], None))
         done += 1
         if context.user_data.get(cancel_key):
             for rest in targets[targets.index(cn) + 1:]:
@@ -14675,7 +14691,10 @@ HELP_TEXT = f"""
     🟢/🔴 онлайн, «был N назад»; статус без
     служебного (Wi-Fi, радио, устройства,
     аптайм); пароль Wi-Fi, имя сети, радио,
-    блокировка устройств, перезагрузка.
+    блокировка устройств, перезагрузка,
+    📶 спидтест (тот же метод «по времени»,
+    раз в минуту на роутер; в журнал, без
+    уведомления).
   Каждое нажатие проверяет, что роутер его.
   📜 Журнал — все действия дилеров (пароли не
   пишутся); 🔔 уведомления вам — вкл/выкл.
@@ -22552,7 +22571,7 @@ def dealer_log_read() -> list:
         return []
 
 
-async def dealer_log(uid, cn: str, what: str, ok: bool = True):
+async def dealer_log(uid, cn: str, what: str, ok: bool = True, notify: bool = True):
     """Write one journal line and, if enabled, tell the admin. Never contains passwords."""
     dl = dealer_get(uid) or {}
     entry = {"ts": int(time.time()), "uid": str(uid), "name": dl.get("name", str(uid)),
@@ -22563,7 +22582,7 @@ async def dealer_log(uid, cn: str, what: str, ok: bool = True):
         atomic_write(DEALER_LOG_FILE, json.dumps(log[-500:], ensure_ascii=False))
     except Exception:
         pass
-    if dealers_load().get("notify") and _admin_app is not None:
+    if notify and dealers_load().get("notify") and _admin_app is not None:
         mark = "" if ok else " ❌ не удалось"
         try:
             await _admin_app.bot.send_message(
@@ -22632,7 +22651,8 @@ async def dl_router_view(q, context, uid, cn: str):
           [InlineKeyboardButton("📡 Радио вкл/откл", callback_data=f"dl_rd:{cn}")],
           [InlineKeyboardButton("🚫 Заблокировать", callback_data=f"dl_bl:{cn}"),
            InlineKeyboardButton("✅ Разблокировать", callback_data=f"dl_ub:{cn}")],
-          [InlineKeyboardButton("🔁 Перезагрузить", callback_data=f"dl_rb:{cn}")],
+          [InlineKeyboardButton("📶 Спидтест", callback_data=f"dl_sp:{cn}"),
+           InlineKeyboardButton("🔁 Перезагрузить", callback_data=f"dl_rb:{cn}")],
           [InlineKeyboardButton("🔄 Обновить", callback_data=f"dl_r:{cn}"),
            InlineKeyboardButton("📋 Мои роутеры", callback_data="dl_list")]]
     await _dl_edit(q, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -22654,6 +22674,49 @@ def _dl_wifipass_valid(pw: str) -> str:
     if any(not (32 <= ord(ch) <= 126) for ch in pw):
         return "только латиница, цифры и обычные знаки"
     return ""
+
+
+DL_SPEED_COOLDOWN_S = 60          # per router: each test pushes ~14 MB through the backend
+_dl_speed_busy = set()            # routers being measured right now
+_dl_speed_last = {}               # cn -> ts of the last finished test
+
+
+async def dl_speedtest(q, uid, cn: str):
+    if cn not in get_online_clients():
+        await _dl_edit(q, f"🔴 <b>{escape(cn)}</b> оффлайн — замерить нельзя.", parse_mode="HTML",
+                       reply_markup=_dl_back(cn))
+        return
+    if cn in _dl_speed_busy:
+        await _dl_edit(q, "⏳ Замер этого роутера уже идёт — подождите.", reply_markup=_dl_back(cn))
+        return
+    wait = int(DL_SPEED_COOLDOWN_S - (time.time() - _dl_speed_last.get(cn, 0)))
+    if wait > 0:
+        await _dl_edit(q, f"⏳ Повторить замер можно через {wait} с.", reply_markup=_dl_back(cn))
+        return
+    _dl_speed_busy.add(cn)
+    try:
+        await _dl_edit(q, f"📶 <b>{escape(cn)}</b> — замер ~{SPEED_WARMUP + SPEED_SECONDS + 2} с...",
+                       parse_mode="HTML")
+        res = await router_speed_measure(cn)
+    finally:
+        _dl_speed_busy.discard(cn)
+        _dl_speed_last[cn] = time.time()
+    if res["ok"] and res["mbps"] is not None:
+        mbps = res["mbps"]
+        lines = [f"📶 <b>{escape(cn)}</b>: <b>{mbps:.1f} Мбит/с</b> {_speed_emoji(mbps)}"]
+        if res["cpu"] is not None:
+            lines.append(f"Процессор роутера во время замера: {res['cpu']}%")
+            if res["cpu"] >= SPEED_BUSY_CPU:
+                lines.append("⚠️ Роутер был загружен — скорость могла упереться в его процессор, "
+                             "а не в линию. Повторите, когда трафика меньше.")
+        text = "\n".join(lines)
+        await dealer_log(uid, cn, f"спидтест: {mbps:.1f} Мбит/с", True, notify=False)
+    else:
+        text = "⚠️ Замер не получился. Попробуйте ещё раз через минуту."
+        await dealer_log(uid, cn, "спидтест", False, notify=False)
+    await _dl_edit(q, text, parse_mode="HTML",
+                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📶 Ещё раз", callback_data=f"dl_sp:{cn}")],
+                                                      [InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")]]))
 
 
 async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -22770,6 +22833,8 @@ async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = f"✅ Устройство <code>{_dl_fmt_mac(_mac12(arg))}</code> разблокировано." if done else _DL_SSH_FAIL
         await dealer_log(uid, cn, f"разблокировал {_dl_fmt_mac(_mac12(arg))}", done)
         await _dl_edit(q, text, parse_mode="HTML", reply_markup=_dl_back(cn))
+    elif act == "dl_sp":
+        await dl_speedtest(q, uid, cn)
     elif act == "dl_rb":
         await _dl_edit(q, f"🔁 Перезагрузить <b>{escape(cn)}</b>? Интернет у клиента пропадёт на 1–2 минуты.",
                        parse_mode="HTML",
