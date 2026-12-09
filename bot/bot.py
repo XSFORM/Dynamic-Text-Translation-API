@@ -9230,6 +9230,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await dla_token_start(update, context)
     elif data == 'dla_add':
         await dla_add_start(update, context)
+    elif data == 'dla_log':
+        await dla_log_view(update, context)
     elif data == 'dla_notify':
         await dla_notify_toggle(update, context)
     elif data == 'dla_startbot':
@@ -12367,6 +12369,71 @@ async def ssh_ping_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
+ROUTER_STATUS_CMD = (
+    "echo UPTIME: $(uptime) && "
+    "echo MEMORY: $(free 2>/dev/null | head -2 || cat /proc/meminfo | head -3) && "
+    "echo VPN_STATUS: $(ifconfig tun0 2>/dev/null | grep 'inet addr' || echo 'tun0 not found') && "
+    "echo CRON: $(crontab -l 2>/dev/null | grep update_script || echo 'no cron') && "
+    "echo SCRIPT: $(/etc/storage/update_script.sh --version 2>/dev/null | head -1 || echo 'not found') && "
+    "echo MODEL: $(nvram get productid 2>/dev/null || echo '?') && "
+    "echo FIRMWARE: $(nvram get firmver_sub 2>/dev/null || nvram get firmver 2>/dev/null || uname -r) && "
+    # WiFi info
+    "echo '---WIFI---' && "
+    "ssid24=$(nvram get rt_ssid 2>/dev/null); "
+    "pass24=$(nvram get rt_wpa_psk 2>/dev/null); "
+    "ssid5=$(nvram get wl_ssid 2>/dev/null); "
+    "pass5=$(nvram get wl_wpa_psk 2>/dev/null); "
+    "echo \"WIFI_2G: $ssid24 | $pass24\" && "
+    "echo \"WIFI_5G: $ssid5 | $pass5\" && "
+    "echo \"RADIO: $(nvram get rt_radio_x 2>/dev/null)/$(nvram get wl_radio_x 2>/dev/null)\" && "
+    # Collect WiFi station MACs, then ARP clients
+    "echo '---CLIENTS---' && "
+    "defgw=$(ip route 2>/dev/null | grep '^default' | head -1 | awk '{print $3}'); "
+    # Get WiFi associated MACs (2.4GHz ra0 + 5GHz rai0)
+    "wifi_macs=$( { "
+    "  iwpriv ra0 show stainfo 2>/dev/null; "
+    "  iwpriv rai0 show stainfo 2>/dev/null; "
+    "} | grep -oiE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | tr 'A-F' 'a-f' | sort -u ); "
+    "cat /proc/net/arp 2>/dev/null | tail -n +2 | grep -v '00:00:00:00:00:00' | "
+    "while read cip _ _ cmac _ cdev; do "
+    "  [ \"$cdev\" = \"lo\" ] && continue; "
+    "  cname=$(grep -i \"$cmac\" /tmp/static_ip.inf 2>/dev/null | head -1 | cut -d',' -f3); "
+    "  [ -z \"$cname\" ] && cname='*'; "
+    "  cmac_lower=$(echo $cmac | tr 'A-F' 'a-f'); "
+    "  if [ \"$cip\" = \"$defgw\" ]; then "
+    "    echo \"GATEWAY: $cip  $cmac\"; "
+    "  elif echo \"$wifi_macs\" | grep -qF \"$cmac_lower\"; then "
+    "    echo \"WIFI: $cip  $cname  $cmac\"; "
+    "  else "
+    "    echo \"LAN: $cip  $cname  $cmac\"; "
+    "  fi; "
+    "done && "
+    # Macfilter (blocked devices)
+    "echo '---MACFILTER---' && "
+    "mf_num=$(nvram get macfilter_num_x 2>/dev/null); "
+    "mf_enable=$(nvram get macfilter_enable_x 2>/dev/null); "
+    "echo \"MF_ENABLE:$mf_enable\" && "
+    "echo \"MF_NUM:$mf_num\" && "
+    "i=0; while [ \"$i\" -lt \"${mf_num:-0}\" ] 2>/dev/null; do "
+    "  mac=$(nvram get macfilter_list_x${i} 2>/dev/null); "
+    "  if [ -n \"$mac\" ]; then "
+    "    fmac=$(echo $mac | sed 's/../&:/g' | sed 's/:$//'); "
+    "    mname=$(grep -i \"$fmac\" /tmp/static_ip.inf 2>/dev/null | head -1 | cut -d',' -f3); "
+    "    [ -z \"$mname\" ] && mname='*'; "
+    "    echo \"MF_MAC:$mac:$mname\"; "
+    "  fi; "
+    "  i=$((i+1)); "
+    "done && "
+    # DNS logging status
+    "echo '---DNSLOG_STATUS---' && "
+    "if grep -q '^log-queries' /etc/storage/dnsmasq/dnsmasq.conf 2>/dev/null; then "
+    "  echo 'DNSLOG:ON'; "
+    "else "
+    "  echo 'DNSLOG:OFF'; "
+    "fi"
+)
+
+
 async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
     q = update.callback_query
     routers = load_routers()
@@ -12382,69 +12449,7 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]))
         return
     await safe_edit_text(q, context, f"🔍 Подключаюсь к <b>{cn}</b>...", parse_mode="HTML")
-    cmd = (
-        "echo UPTIME: $(uptime) && "
-        "echo MEMORY: $(free 2>/dev/null | head -2 || cat /proc/meminfo | head -3) && "
-        "echo VPN_STATUS: $(ifconfig tun0 2>/dev/null | grep 'inet addr' || echo 'tun0 not found') && "
-        "echo CRON: $(crontab -l 2>/dev/null | grep update_script || echo 'no cron') && "
-        "echo SCRIPT: $(/etc/storage/update_script.sh --version 2>/dev/null | head -1 || echo 'not found') && "
-        "echo MODEL: $(nvram get productid 2>/dev/null || echo '?') && "
-        "echo FIRMWARE: $(nvram get firmver_sub 2>/dev/null || nvram get firmver 2>/dev/null || uname -r) && "
-        # WiFi info
-        "echo '---WIFI---' && "
-        "ssid24=$(nvram get rt_ssid 2>/dev/null); "
-        "pass24=$(nvram get rt_wpa_psk 2>/dev/null); "
-        "ssid5=$(nvram get wl_ssid 2>/dev/null); "
-        "pass5=$(nvram get wl_wpa_psk 2>/dev/null); "
-        "echo \"WIFI_2G: $ssid24 | $pass24\" && "
-        "echo \"WIFI_5G: $ssid5 | $pass5\" && "
-        "echo \"RADIO: $(nvram get rt_radio_x 2>/dev/null)/$(nvram get wl_radio_x 2>/dev/null)\" && "
-        # Collect WiFi station MACs, then ARP clients
-        "echo '---CLIENTS---' && "
-        "defgw=$(ip route 2>/dev/null | grep '^default' | head -1 | awk '{print $3}'); "
-        # Get WiFi associated MACs (2.4GHz ra0 + 5GHz rai0)
-        "wifi_macs=$( { "
-        "  iwpriv ra0 show stainfo 2>/dev/null; "
-        "  iwpriv rai0 show stainfo 2>/dev/null; "
-        "} | grep -oiE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | tr 'A-F' 'a-f' | sort -u ); "
-        "cat /proc/net/arp 2>/dev/null | tail -n +2 | grep -v '00:00:00:00:00:00' | "
-        "while read cip _ _ cmac _ cdev; do "
-        "  [ \"$cdev\" = \"lo\" ] && continue; "
-        "  cname=$(grep -i \"$cmac\" /tmp/static_ip.inf 2>/dev/null | head -1 | cut -d',' -f3); "
-        "  [ -z \"$cname\" ] && cname='*'; "
-        "  cmac_lower=$(echo $cmac | tr 'A-F' 'a-f'); "
-        "  if [ \"$cip\" = \"$defgw\" ]; then "
-        "    echo \"GATEWAY: $cip  $cmac\"; "
-        "  elif echo \"$wifi_macs\" | grep -qF \"$cmac_lower\"; then "
-        "    echo \"WIFI: $cip  $cname  $cmac\"; "
-        "  else "
-        "    echo \"LAN: $cip  $cname  $cmac\"; "
-        "  fi; "
-        "done && "
-        # Macfilter (blocked devices)
-        "echo '---MACFILTER---' && "
-        "mf_num=$(nvram get macfilter_num_x 2>/dev/null); "
-        "mf_enable=$(nvram get macfilter_enable_x 2>/dev/null); "
-        "echo \"MF_ENABLE:$mf_enable\" && "
-        "echo \"MF_NUM:$mf_num\" && "
-        "i=0; while [ \"$i\" -lt \"${mf_num:-0}\" ] 2>/dev/null; do "
-        "  mac=$(nvram get macfilter_list_x${i} 2>/dev/null); "
-        "  if [ -n \"$mac\" ]; then "
-        "    fmac=$(echo $mac | sed 's/../&:/g' | sed 's/:$//'); "
-        "    mname=$(grep -i \"$fmac\" /tmp/static_ip.inf 2>/dev/null | head -1 | cut -d',' -f3); "
-        "    [ -z \"$mname\" ] && mname='*'; "
-        "    echo \"MF_MAC:$mac:$mname\"; "
-        "  fi; "
-        "  i=$((i+1)); "
-        "done && "
-        # DNS logging status
-        "echo '---DNSLOG_STATUS---' && "
-        "if grep -q '^log-queries' /etc/storage/dnsmasq/dnsmasq.conf 2>/dev/null; then "
-        "  echo 'DNSLOG:ON'; "
-        "else "
-        "  echo 'DNSLOG:OFF'; "
-        "fi"
-    )
+    cmd = ROUTER_STATUS_CMD
     ok, out = router_ssh_exec(cn, cmd)
     if ok:
         # Parse and format output nicely
@@ -12632,6 +12637,69 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         disable_web_page_preview=True,
         reply_markup=InlineKeyboardMarkup(kb))
 
+_MAC12_RE = re.compile(r"^[0-9A-F]{12}$")
+
+
+def _mac12(mac: str) -> str:
+    """'a8:9c:ed:7b:0d:c5' / 'A89CED7B0DC5' -> 'A89CED7B0DC5'; anything else -> ''.
+    The result is the ONLY form ever put into a shell command."""
+    m = (mac or "").upper().replace(":", "").replace("-", "")
+    return m if _MAC12_RE.match(m) else ""
+
+
+def _mf_block_cmd(mac: str) -> str:
+    """Shell that adds a MAC to the router's MAC filter ('' if MAC invalid)."""
+    mac_raw = _mac12(mac)
+    if not mac_raw:
+        return ""
+    return (
+        f'num=$(nvram get macfilter_num_x 2>/dev/null); '
+        f'[ -z "$num" ] && num=0; '
+        f'nvram set macfilter_list_x${{num}}={mac_raw} && '
+        f'nvram set macfilter_time_x${{num}}=00002359 && '
+        f'nvram set macfilter_date_x${{num}}=1111111 && '
+        f'nvram set macfilter_num_x=$((num+1)) && '
+        f'nvram set macfilter_enable_x=2 && '
+        f'nvram commit && '
+        f'restart_firewall && '
+        f'echo "BLOCK_OK"'
+    )
+
+
+def _mf_unblock_cmd(mac: str) -> str:
+    """Shell that removes a MAC from the MAC filter, shifting the rest down ('' if invalid)."""
+    mac_raw = _mac12(mac)
+    if not mac_raw:
+        return ""
+    return (
+        'num=$(nvram get macfilter_num_x 2>/dev/null); '
+        '[ -z "$num" -o "$num" = "0" ] && echo "EMPTY" && exit 0; '
+        'found=-1; i=0; while [ "$i" -lt "$num" ]; do '
+        '  m=$(nvram get macfilter_list_x${i} 2>/dev/null); '
+        f'  [ "$m" = "{mac_raw}" ] && found=$i; '
+        '  i=$((i+1)); '
+        'done; '
+        '[ "$found" = "-1" ] && echo "NOT_FOUND" && exit 0; '
+        # Shift entries down
+        'i=$found; last=$((num-1)); '
+        'while [ "$i" -lt "$last" ]; do '
+        '  next=$((i+1)); '
+        '  nvram set macfilter_list_x${i}=$(nvram get macfilter_list_x${next}); '
+        '  nvram set macfilter_time_x${i}=$(nvram get macfilter_time_x${next}); '
+        '  nvram set macfilter_date_x${i}=$(nvram get macfilter_date_x${next}); '
+        '  i=$((i+1)); '
+        'done; '
+        # Clear last entry and decrement count
+        'nvram set macfilter_list_x${last}= && '
+        'nvram set macfilter_time_x${last}= && '
+        'nvram set macfilter_date_x${last}= && '
+        'nvram set macfilter_num_x=$last && '
+        'nvram commit && '
+        'restart_firewall && '
+        'echo "UNBLOCK_OK"'
+    )
+
+
 async def ssh_mf_block_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
     """Show list of connected clients to block."""
     q = update.callback_query
@@ -12693,18 +12761,11 @@ async def ssh_mf_do_block(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
     q = update.callback_query
     await safe_edit_text(q, context, f"🚫 Блокирую <code>{escape(mac_raw)}</code> на <b>{cn}</b>...", parse_mode="HTML")
     # Build shell command to add MAC to macfilter
-    cmd = (
-        f'num=$(nvram get macfilter_num_x 2>/dev/null); '
-        f'[ -z "$num" ] && num=0; '
-        f'nvram set macfilter_list_x${{num}}={mac_raw} && '
-        f'nvram set macfilter_time_x${{num}}=00002359 && '
-        f'nvram set macfilter_date_x${{num}}=1111111 && '
-        f'nvram set macfilter_num_x=$((num+1)) && '
-        f'nvram set macfilter_enable_x=2 && '
-        f'nvram commit && '
-        f'restart_firewall && '
-        f'echo "BLOCK_OK"'
-    )
+    cmd = _mf_block_cmd(mac_raw)
+    if not cmd:
+        await q.message.edit_text("❌ Неверный MAC.", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]))
+        return
     ok, out = router_ssh_exec(cn, cmd)
     if ok and "BLOCK_OK" in out:
         fmt_mac = ':'.join(mac_raw[i:i+2] for i in range(0, 12, 2)) if len(mac_raw) == 12 else mac_raw
@@ -12753,33 +12814,11 @@ async def ssh_mf_do_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     q = update.callback_query
     await safe_edit_text(q, context, f"✅ Разблокирую <code>{escape(mac_raw)}</code> на <b>{cn}</b>...", parse_mode="HTML")
     # Shell command: find the MAC, remove it, shift remaining entries down
-    cmd = (
-        'num=$(nvram get macfilter_num_x 2>/dev/null); '
-        '[ -z "$num" -o "$num" = "0" ] && echo "EMPTY" && exit 0; '
-        'found=-1; i=0; while [ "$i" -lt "$num" ]; do '
-        '  m=$(nvram get macfilter_list_x${i} 2>/dev/null); '
-        f'  [ "$m" = "{mac_raw}" ] && found=$i; '
-        '  i=$((i+1)); '
-        'done; '
-        '[ "$found" = "-1" ] && echo "NOT_FOUND" && exit 0; '
-        # Shift entries down
-        'i=$found; last=$((num-1)); '
-        'while [ "$i" -lt "$last" ]; do '
-        '  next=$((i+1)); '
-        '  nvram set macfilter_list_x${i}=$(nvram get macfilter_list_x${next}); '
-        '  nvram set macfilter_time_x${i}=$(nvram get macfilter_time_x${next}); '
-        '  nvram set macfilter_date_x${i}=$(nvram get macfilter_date_x${next}); '
-        '  i=$((i+1)); '
-        'done; '
-        # Clear last entry and decrement count
-        'nvram set macfilter_list_x${last}= && '
-        'nvram set macfilter_time_x${last}= && '
-        'nvram set macfilter_date_x${last}= && '
-        'nvram set macfilter_num_x=$last && '
-        'nvram commit && '
-        'restart_firewall && '
-        'echo "UNBLOCK_OK"'
-    )
+    cmd = _mf_unblock_cmd(mac_raw)
+    if not cmd:
+        await q.message.edit_text("❌ Неверный MAC.", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]))
+        return
     ok, out = router_ssh_exec(cn, cmd)
     if ok and "UNBLOCK_OK" in out:
         fmt_mac = ':'.join(mac_raw[i:i+2] for i in range(0, 12, 2)) if len(mac_raw) == 12 else mac_raw
@@ -12830,6 +12869,25 @@ async def ssh_wifipass_band(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         f"Введите новый пароль (минимум 8 символов):{warn}",
         parse_mode="HTML")
 
+def _wifipass_cmd(band: str, password: str) -> str:
+    """Shell to set the WiFi (WPA) password for 2g / 5g / both and apply."""
+    safe_pw = password.replace("'", "'\\''")
+    cmds = []
+    if band in ("2g", "both"):
+        cmds.append(f"nvram set rt_wpa_psk='{safe_pw}'")
+    if band in ("5g", "both"):
+        cmds.append(f"nvram set wl_wpa_psk='{safe_pw}'")
+    cmds.append("nvram commit")
+    if band == "2g":
+        cmds.append("radio2_restart 2>/dev/null")
+    elif band == "5g":
+        cmds.append("radio5_restart 2>/dev/null")
+    else:  # both
+        cmds.append("radio2_restart 2>/dev/null; radio5_restart 2>/dev/null")
+    cmds.append('echo "WIFIPASS_OK"')
+    return " && ".join(cmds)
+
+
 async def ssh_wifipass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Receive new WiFi password and apply via SSH."""
     if not context.user_data.get('await_ssh_wifipass'):
@@ -12844,23 +12902,7 @@ async def ssh_wifipass_receive(update: Update, context: ContextTypes.DEFAULT_TYP
     if len(password) < 8:
         await update.message.reply_text("❌ Пароль должен быть минимум 8 символов.")
         return True
-    safe_pw = password.replace("'", "'\\''")
-    # Build command based on band
-    cmds = []
-    if band in ("2g", "both"):
-        cmds.append(f"nvram set rt_wpa_psk='{safe_pw}'")
-    if band in ("5g", "both"):
-        cmds.append(f"nvram set wl_wpa_psk='{safe_pw}'")
-    cmds.append("nvram commit")
-    # Apply
-    if band == "2g":
-        cmds.append("radio2_restart 2>/dev/null")
-    elif band == "5g":
-        cmds.append("radio5_restart 2>/dev/null")
-    else:  # both
-        cmds.append("radio2_restart 2>/dev/null; radio5_restart 2>/dev/null")
-    cmds.append('echo "WIFIPASS_OK"')
-    cmd = " && ".join(cmds)
+    cmd = _wifipass_cmd(band, password)
     msg = await update.message.reply_text(f"🔑 Меняю пароль WiFi на <b>{cn}</b>...", parse_mode="HTML")
     ok, out = router_ssh_exec(cn, cmd)
     band_label = {"2g": "2.4GHz", "5g": "5GHz", "both": "оба диапазона"}.get(band, band)
@@ -14620,6 +14662,24 @@ HELP_TEXT = f"""
   • server.conf — конфиг сервера
   • client-template.txt — шаблон клиента
   Защита от случайной перезаписи.
+
+👥 Дилеры (SSH Роутеры → Дилеры)
+  Отдельный дилерский бот (один на всех дилеров,
+  токен из @BotFather). В нём ТОЛЬКО дилерские
+  кнопки — админских функций там физически нет.
+  Дилер жмёт Start → видит свой Telegram ID →
+  вы добавляете его и отмечаете его роутеры
+  (галочками или «по букве»: S → S1, S2, S10,
+  но не s25s / sylap-22). Роутер — у одного
+  дилера. Дилер видит только свои роутеры:
+    🟢/🔴 онлайн, «был N назад»; статус без
+    служебного (Wi-Fi, радио, устройства,
+    аптайм); пароль Wi-Fi, имя сети, радио,
+    блокировка устройств, перезагрузка.
+  Каждое нажатие проверяет, что роутер его.
+  📜 Журнал — все действия дилеров (пароли не
+  пишутся); 🔔 уведомления вам — вкл/выкл.
+  Об оффлайне дилерам не сообщается.
 
 🖥️ SSH Роутеры
   Управление роутерами через SSH:
@@ -22422,6 +22482,180 @@ async def _dl_edit(q, text, **kwargs):
             raise
 
 
+# --- status for dealers: same SSH command as admin, reduced output ----------
+def router_status_parse(out: str) -> dict:
+    """Parse ROUTER_STATUS_CMD output into what a dealer may see."""
+    st = {"uptime": "", "model": "", "wifi": {}, "radio": ("", ""), "clients": [], "blocked": []}
+    section = "sys"
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if line.startswith("---") and line.endswith("---"):
+            section = line.strip("-").lower()
+            continue
+        if section == "sys":
+            if line.startswith("UPTIME:"):
+                m = re.search(r"up\s+(.+?),\s+(?:\d+\s+users?,\s+)?load", line)
+                st["uptime"] = (m.group(1) if m else line[7:]).strip()
+            elif line.startswith("MODEL:"):
+                st["model"] = line[6:].strip()
+        elif section == "wifi":
+            if line.startswith(("WIFI_2G:", "WIFI_5G:")):
+                ssid, _, pwd = raw.split(":", 1)[1].partition(" | ")
+                if ssid.strip():
+                    st["wifi"]["2g" if line.startswith("WIFI_2G") else "5g"] = (ssid.strip(), pwd.strip())
+            elif line.startswith("RADIO:"):
+                r24, _, r5 = line[6:].strip().partition("/")
+                st["radio"] = (r24.strip(), r5.strip())
+        elif section == "clients":
+            for tag, kind in (("WIFI:", "wifi"), ("LAN:", "lan")):
+                if line.startswith(tag):
+                    ip = name = mac = ""
+                    for tok in line[len(tag):].split():
+                        if tok.count(".") == 3 and not ip:
+                            ip = tok
+                        elif _mac12(tok):
+                            mac = tok
+                        elif tok != "*" and not name:
+                            name = tok
+                    if mac:
+                        st["clients"].append((kind, ip, name, mac))
+        elif section == "macfilter":
+            if line.startswith("MF_MAC:"):
+                rest = line[7:]
+                m12 = _mac12(rest[:12])
+                if m12:
+                    nm = rest[13:].strip() if len(rest) > 13 else ""
+                    st["blocked"].append((m12, "" if nm == "*" else nm))
+    return st
+
+
+def _dl_single_band(st: dict) -> bool:
+    r24, r5 = st.get("radio", ("", ""))
+    return bool(r24) and not r5
+
+
+def _dl_fmt_mac(m12: str) -> str:
+    return ":".join(m12[i:i + 2] for i in range(0, 12, 2)).lower()
+
+
+# --- journal + notify -------------------------------------------------------
+DEALER_LOG_FILE = "/root/monitor_bot/dealer_log.json"
+_admin_app = None   # set in post_init: dealer actions are reported through the admin bot
+
+
+def dealer_log_read() -> list:
+    try:
+        with open(DEALER_LOG_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+async def dealer_log(uid, cn: str, what: str, ok: bool = True):
+    """Write one journal line and, if enabled, tell the admin. Never contains passwords."""
+    dl = dealer_get(uid) or {}
+    entry = {"ts": int(time.time()), "uid": str(uid), "name": dl.get("name", str(uid)),
+             "cn": cn, "what": what, "ok": ok}
+    log = dealer_log_read()
+    log.append(entry)
+    try:
+        atomic_write(DEALER_LOG_FILE, json.dumps(log[-500:], ensure_ascii=False))
+    except Exception:
+        pass
+    if dealers_load().get("notify") and _admin_app is not None:
+        mark = "" if ok else " ❌ не удалось"
+        try:
+            await _admin_app.bot.send_message(
+                ADMIN_ID, f"👥 {escape(entry['name'])}: {escape(what)} на <b>{escape(cn)}</b>{mark}",
+                parse_mode="HTML")
+        except Exception:
+            pass
+
+
+# --- dealer bot UI -------------------------------------------------------------
+def _dl_back(cn: str = None):
+    rows = []
+    if cn:
+        rows.append([InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")])
+    rows.append([InlineKeyboardButton("📋 Мои роутеры", callback_data="dl_list")])
+    return InlineKeyboardMarkup(rows)
+
+
+_DL_SSH_FAIL = "⚠️ Не удалось связаться с роутером. Если он только что перезагружался — подождите минуту."
+
+
+async def dl_router_view(q, context, uid, cn: str):
+    online = get_online_clients()
+    if cn not in online:
+        ts = router_seen_load().get(cn)
+        ago = f"Был в сети {_fmt_ago(time.time() - ts)} назад." if ts else "Давно не был в сети."
+        await _dl_edit(q, f"🔴 <b>{escape(cn)}</b> — оффлайн.\n{ago}", parse_mode="HTML", reply_markup=_dl_back())
+        return
+    await _dl_edit(q, f"🔍 Подключаюсь к <b>{escape(cn)}</b>...", parse_mode="HTML")
+    ok, out = await asyncio.to_thread(router_ssh_exec, cn, ROUTER_STATUS_CMD)
+    if not ok:
+        await _dl_edit(q, f"🟢 <b>{escape(cn)}</b> в сети, но {_DL_SSH_FAIL[2:].lower()}",
+                       parse_mode="HTML", reply_markup=_dl_back())
+        return
+    st = router_status_parse(out)
+    context.user_data[f"dls_{cn}"] = st
+    lines = [f"🟢 <b>{escape(cn)}</b>" + (f" · {escape(st['model'])}" if st["model"] else "")]
+    if st["uptime"]:
+        lines.append(f"⏱ Работает: {escape(st['uptime'])}")
+    lines.append("")
+    lines.append("📶 <b>Wi-Fi:</b>")
+    for band, label in (("2g", "2.4GHz"), ("5g", "5GHz")):
+        if band in st["wifi"]:
+            ssid, pwd = st["wifi"][band]
+            lines.append(f"  {label}: <code>{escape(ssid)}</code> 🔑 <code>{escape(pwd)}</code>")
+    r24, r5 = st["radio"]
+    mark = lambda v: {"1": "✅", "0": "❌"}.get(v, "❓")
+    lines.append(f"  📡 Радио: 2.4GHz {mark(r24)}" + ("" if _dl_single_band(st) else f" · 5GHz {mark(r5)}"))
+    blocked = {m for m, _ in st["blocked"]}
+    lines.append("")
+    lines.append(f"👥 <b>Устройства ({len(st['clients'])}):</b>")
+    for kind, ip, name, mac in st["clients"]:
+        lbl = _mac_label(mac)
+        icon = "📶" if kind == "wifi" else "🔌"
+        lines.append(f"  {icon} {escape(name or '—')} <code>{escape(ip)}</code>"
+                     + (f" · {escape(lbl)}" if lbl else ""))
+    if not st["clients"]:
+        lines.append("  нет")
+    if st["blocked"]:
+        lines.append("")
+        lines.append(f"🚫 <b>Заблокированы ({len(st['blocked'])}):</b>")
+        for m12, nm in st["blocked"]:
+            lines.append(f"  <code>{_dl_fmt_mac(m12)}</code>" + (f" {escape(nm)}" if nm else ""))
+    kb = [[InlineKeyboardButton("🔑 Пароль Wi-Fi", callback_data=f"dl_wp:{cn}"),
+           InlineKeyboardButton("📶 Имя сети", callback_data=f"dl_ss:{cn}")],
+          [InlineKeyboardButton("📡 Радио вкл/откл", callback_data=f"dl_rd:{cn}")],
+          [InlineKeyboardButton("🚫 Заблокировать", callback_data=f"dl_bl:{cn}"),
+           InlineKeyboardButton("✅ Разблокировать", callback_data=f"dl_ub:{cn}")],
+          [InlineKeyboardButton("🔁 Перезагрузить", callback_data=f"dl_rb:{cn}")],
+          [InlineKeyboardButton("🔄 Обновить", callback_data=f"dl_r:{cn}"),
+           InlineKeyboardButton("📋 Мои роутеры", callback_data="dl_list")]]
+    await _dl_edit(q, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+def _dl_band_kb(cn: str, act: str, st: dict, with_both: bool = True):
+    rows = [[InlineKeyboardButton("📶 2.4GHz (без перезагрузки)", callback_data=f"{act}:{cn}:2g")]]
+    if not _dl_single_band(st):
+        rows.append([InlineKeyboardButton("📶 5GHz (⚠️ перезагрузка)", callback_data=f"{act}:{cn}:5g")])
+        if with_both:
+            rows.append([InlineKeyboardButton("📶 Оба (⚠️ перезагрузка)", callback_data=f"{act}:{cn}:both")])
+    rows.append([InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _dl_wifipass_valid(pw: str) -> str:
+    if not 8 <= len(pw) <= 63:
+        return "нужно 8–63 символа"
+    if any(not (32 <= ord(ch) <= 126) for ch in pw):
+        return "только латиница, цифры и обычные знаки"
+    return ""
+
+
 async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid = q.from_user.id
@@ -22430,20 +22664,124 @@ async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = q.data or ""
     await q.answer()
+    context.user_data.pop("dl_await", None)        # any button cancels a pending input
     if data == "dl_list":
         text, kb = dl_list_view(uid)
         await _dl_edit(q, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
-    if data.startswith("dl_r:"):
-        cn = data[5:]
-        if not dealer_owns(uid, cn):
-            await _dl_edit(q, "⛔ Это не ваш роутер.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Мои роутеры", callback_data="dl_list")]]))
-            return
-        await _dl_edit(q, f"🔧 <b>{escape(cn)}</b>\n\nДействия с роутером появятся на следующем этапе.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Мои роутеры", callback_data="dl_list")]]))
+    act, _, rest = data.partition(":")
+    parts = rest.split(":")
+    cn = parts[0] if parts else ""
+    # every router action: the router must belong to THIS dealer (callback data is never trusted)
+    if not cn or not dealer_owns(uid, cn):
+        await _dl_edit(q, "⛔ Это не ваш роутер.", reply_markup=_dl_back())
         return
+    arg = parts[1] if len(parts) > 1 else ""
+    arg2 = parts[2] if len(parts) > 2 else ""
+    st = context.user_data.get(f"dls_{cn}", {})
+
+    if act == "dl_r":
+        await dl_router_view(q, context, uid, cn)
+    elif act in ("dl_wp", "dl_ss"):
+        what = "пароль Wi-Fi" if act == "dl_wp" else "имя сети"
+        await _dl_edit(q, f"Сменить {what} на <b>{escape(cn)}</b> — выберите диапазон:", parse_mode="HTML",
+                       reply_markup=_dl_band_kb(cn, act + "b", st))
+    elif act in ("dl_wpb", "dl_ssb") and arg in ("2g", "5g", "both"):
+        if arg != "2g" and _dl_single_band(st):
+            await _dl_edit(q, "На этом роутере нет 5GHz.", reply_markup=_dl_back(cn))
+            return
+        context.user_data["dl_await"] = {"act": act, "cn": cn, "band": arg}
+        hint = ("Новый пароль (8–63 символа латиницей):" if act == "dl_wpb"
+                else "Новое имя сети (до 32 символов латиницей):")
+        warn = "\n⚠️ Роутер перезагрузится." if arg != "2g" else ""
+        await _dl_edit(q, f"<b>{escape(cn)}</b>: {hint}{warn}", parse_mode="HTML",
+                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data=f"dl_r:{cn}")]]))
+    elif act == "dl_rd":
+        r24, r5 = st.get("radio", ("", ""))
+        rows = [[InlineKeyboardButton("🟢 Вкл 2.4GHz", callback_data=f"dl_rds:{cn}:2g:1"),
+                 InlineKeyboardButton("🔴 Откл 2.4GHz", callback_data=f"dl_rds:{cn}:2g:0")]]
+        if not _dl_single_band(st):
+            rows.append([InlineKeyboardButton("🟢 Вкл 5GHz ⚠️", callback_data=f"dl_rds:{cn}:5g:1"),
+                         InlineKeyboardButton("🔴 Откл 5GHz ⚠️", callback_data=f"dl_rds:{cn}:5g:0")])
+        rows.append([InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")])
+        await _dl_edit(q, f"📡 Радио на <b>{escape(cn)}</b>\n5GHz — ⚠️ роутер перезагрузится.\n"
+                          f"Выключение отключит всех на этом диапазоне.",
+                       parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+    elif act == "dl_rds" and arg in ("2g", "5g") and arg2 in ("0", "1"):
+        on = arg2 == "1"
+        label = "2.4GHz" if arg == "2g" else "5GHz"
+        await _dl_edit(q, f"📡 {'Включаю' if on else 'Выключаю'} {label}...")
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, _radio_cmd(arg, on))
+        if ok and "RADIO_OK" in out:
+            text = f"✅ {label} {'включён' if on else 'выключен'}." + ("\n⚠️ Роутер перезагружается." if arg == "5g" else "")
+            done = True
+        elif "RADIO_NOKEY" in (out or ""):
+            text, done = f"⚠️ На этом роутере нет {label}.", False
+        elif arg == "5g" and not ok:
+            text, done = "⏳ Роутер ушёл в перезагрузку. Через минуту-две нажмите «К роутеру».", True
+        else:
+            text, done = _DL_SSH_FAIL, False
+        await dealer_log(uid, cn, f"{'включил' if on else 'выключил'} радио {label}", done)
+        await _dl_edit(q, text, reply_markup=_dl_back(cn))
+    elif act == "dl_bl":
+        blocked = {m for m, _ in st.get("blocked", [])}
+        rows = []
+        for kind, ip, name, mac in st.get("clients", []):
+            m12 = _mac12(mac)
+            if m12 and m12 not in blocked:
+                rows.append([InlineKeyboardButton(f"{'📶' if kind == 'wifi' else '🔌'} {name or ip} ({mac[-8:]})",
+                                                  callback_data=f"dl_blk:{cn}:{m12}")])
+        if not rows:
+            await _dl_edit(q, "Нет устройств для блокировки (откройте роутер заново, чтобы обновить список).",
+                           reply_markup=_dl_back(cn))
+            return
+        rows.append([InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")])
+        await _dl_edit(q, f"🚫 Кого заблокировать на <b>{escape(cn)}</b>?", parse_mode="HTML",
+                       reply_markup=InlineKeyboardMarkup(rows))
+    elif act == "dl_blk":
+        cmd = _mf_block_cmd(arg)
+        if not cmd:
+            await _dl_edit(q, "❌ Неверное устройство.", reply_markup=_dl_back(cn))
+            return
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
+        done = ok and "BLOCK_OK" in out
+        await dealer_log(uid, cn, f"заблокировал {_dl_fmt_mac(_mac12(arg))}", done)
+        await _dl_edit(q, f"✅ Устройство <code>{_dl_fmt_mac(_mac12(arg))}</code> заблокировано." if done else _DL_SSH_FAIL,
+                       parse_mode="HTML", reply_markup=_dl_back(cn))
+    elif act == "dl_ub":
+        rows = [[InlineKeyboardButton(f"🚫 {nm or _dl_fmt_mac(m12)}", callback_data=f"dl_ubk:{cn}:{m12}")]
+                for m12, nm in st.get("blocked", [])]
+        if not rows:
+            await _dl_edit(q, "Заблокированных устройств нет.", reply_markup=_dl_back(cn))
+            return
+        rows.append([InlineKeyboardButton("◀️ К роутеру", callback_data=f"dl_r:{cn}")])
+        await _dl_edit(q, f"✅ Кого разблокировать на <b>{escape(cn)}</b>?", parse_mode="HTML",
+                       reply_markup=InlineKeyboardMarkup(rows))
+    elif act == "dl_ubk":
+        cmd = _mf_unblock_cmd(arg)
+        if not cmd:
+            await _dl_edit(q, "❌ Неверное устройство.", reply_markup=_dl_back(cn))
+            return
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
+        done = ok and "UNBLOCK_OK" in out
+        if ok and "NOT_FOUND" in out:
+            text = "⚠️ Этого устройства уже нет в списке блокировки."
+        else:
+            text = f"✅ Устройство <code>{_dl_fmt_mac(_mac12(arg))}</code> разблокировано." if done else _DL_SSH_FAIL
+        await dealer_log(uid, cn, f"разблокировал {_dl_fmt_mac(_mac12(arg))}", done)
+        await _dl_edit(q, text, parse_mode="HTML", reply_markup=_dl_back(cn))
+    elif act == "dl_rb":
+        await _dl_edit(q, f"🔁 Перезагрузить <b>{escape(cn)}</b>? Интернет у клиента пропадёт на 1–2 минуты.",
+                       parse_mode="HTML",
+                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, перезагрузить", callback_data=f"dl_rby:{cn}")],
+                                                          [InlineKeyboardButton("◀️ Нет", callback_data=f"dl_r:{cn}")]]))
+    elif act == "dl_rby":
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, "reboot")
+        await dealer_log(uid, cn, "перезагрузил роутер", ok)
+        await _dl_edit(q, "🔁 Перезагружается. Через 1–2 минуты будет снова в сети." if ok else _DL_SSH_FAIL,
+                       reply_markup=_dl_back())
+    else:
+        await _dl_edit(q, "Неизвестное действие.", reply_markup=_dl_back(cn))
 
 
 async def dl_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -22451,8 +22789,47 @@ async def dl_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not dealer_get(uid):
         await update.message.reply_text(_dl_deny_text(uid), parse_mode="HTML")
         return
-    text, kb = dl_list_view(uid)
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    w = context.user_data.pop("dl_await", None)
+    if not w:
+        text, kb = dl_list_view(uid)
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    cn, band, act = w.get("cn", ""), w.get("band", "2g"), w.get("act")
+    if not dealer_owns(uid, cn):                     # re-check: access may have been removed meanwhile
+        await update.message.reply_text("⛔ Это не ваш роутер.", reply_markup=_dl_back())
+        return
+    value = (update.message.text or "").strip()
+    cancel = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data=f"dl_r:{cn}")]])
+    if act == "dl_wpb":
+        why = _dl_wifipass_valid(value)
+        if why:
+            context.user_data["dl_await"] = w
+            await update.message.reply_text(f"❌ Не подходит: {why}. Ещё раз:", reply_markup=cancel)
+            return
+        cmd, okmark, what = _wifipass_cmd(band, value), "WIFIPASS_OK", "сменил пароль Wi-Fi"
+    elif act == "dl_ssb":
+        why = _ssid_valid(value)
+        if why:
+            context.user_data["dl_await"] = w
+            await update.message.reply_text(f"❌ Не подходит: {why}. Ещё раз:", reply_markup=cancel)
+            return
+        cmd, okmark, what = _ssid_cmd(band, value), "SSID_OK", "сменил имя сети"
+    else:
+        return
+    label = {"2g": "2.4GHz", "5g": "5GHz", "both": "2.4+5GHz"}.get(band, band)
+    msg = await update.message.reply_text(f"⏳ Применяю на <b>{escape(cn)}</b>...", parse_mode="HTML")
+    ok, out = await asyncio.to_thread(router_ssh_exec, cn, cmd)
+    done = ok and okmark in out
+    if not done and band != "2g" and not ok:
+        done, text = True, "⏳ Роутер ушёл в перезагрузку — через минуту-две проверьте."
+    elif done:
+        shown = value if act == "dl_wpb" else (value + (f" / {(value + '_5G')[:32]}" if band == "both" else ""))
+        text = (f"✅ Готово ({label}): <code>{escape(shown)}</code>"
+                + ("\n⚠️ Роутер перезагружается." if band != "2g" else ""))
+    else:
+        text = _DL_SSH_FAIL
+    await dealer_log(uid, cn, f"{what} {label}", done)       # the value itself is never logged
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=_dl_back(cn))
 
 
 # --- admin side: «👥 Дилеры» -----------------------------------------------
@@ -22480,7 +22857,8 @@ async def dla_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
         lines.append("Дилеров пока нет.")
     if note:
         lines += ["", note]
-    kb.append([InlineKeyboardButton("➕ Добавить дилера", callback_data="dla_add")])
+    kb.append([InlineKeyboardButton("➕ Добавить дилера", callback_data="dla_add"),
+               InlineKeyboardButton("📜 Журнал", callback_data="dla_log")])
     kb.append([InlineKeyboardButton("🤖 Токен дилерского бота", callback_data="dla_token"),
                InlineKeyboardButton("🔕 Выкл уведомления" if d.get("notify") else "🔔 Вкл уведомления",
                                     callback_data="dla_notify")])
@@ -22488,6 +22866,23 @@ async def dla_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
         kb.append([InlineKeyboardButton("▶️ Запустить дилерский бот", callback_data="dla_startbot")])
     kb.append([InlineKeyboardButton("◀️ SSH Роутеры", callback_data="ssh_routers")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+def _dla_log_lines(entries: list) -> list:
+    out = []
+    for x in reversed(entries):
+        when = datetime.fromtimestamp(x.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M")
+        mark = "" if x.get("ok", True) else " ❌"
+        out.append(f"{when} {escape(x.get('name', ''))}: {escape(x.get('what', ''))} · "
+                   f"<b>{escape(x.get('cn', ''))}</b>{mark}")
+    return out
+
+
+async def dla_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    log = dealer_log_read()[-25:]
+    lines = ["📜 <b>Журнал дилеров</b> (последние 25)", ""] + (_dla_log_lines(log) or ["Пусто."])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_dla_back())
 
 
 async def dla_token_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -22586,6 +22981,9 @@ async def dla_dealer_view(update: Update, context: ContextTypes.DEFAULT_TYPE, ui
     lines = [f"👤 <b>{escape(dl.get('name', uid))}</b>", f"Telegram ID: <code>{uid}</code>",
              f"Добавлен: {dl.get('added', '?')}", "",
              f"Роутеры ({len(cns)}): " + (", ".join(escape(c) for c in cns) if cns else "нет")]
+    mine = [x for x in dealer_log_read() if x.get("uid") == str(uid)][-10:]
+    if mine:
+        lines += ["", "📜 <b>Последние действия:</b>"] + _dla_log_lines(mine)
     if note:
         lines += ["", note]
     kb = [[InlineKeyboardButton("☑️ Роутеры", callback_data=f"dla_sel:{uid}"),
@@ -22748,6 +23146,8 @@ async def dla_start_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 #  MAIN
 # =====================================================================
 async def post_init(application):
+    global _admin_app
+    _admin_app = application
     await application.bot.set_my_commands([
         ("start", "Главное меню"),
     ])
