@@ -7883,6 +7883,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
     # SSH WiFi password change text input
     if context.user_data.get('await_ssh_wifipass'):
         await ssh_wifipass_receive(update, context); return
+    if context.user_data.get('await_ssh_ssid'):
+        await ssh_ssid_receive(update, context); return
     # Auto IP text inputs
     if context.user_data.get('await_aip_add'):
         await auto_ip_add_handler(update, context); return
@@ -8809,6 +8811,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts_d = data[len('ssh_mf_dounblock:'):].split(':', 1)
         if len(parts_d) == 2:
             await ssh_mf_do_unblock(update, context, parts_d[0], parts_d[1])
+    elif data.startswith('ssh_ssid:'):
+        await ssh_ssid_menu(update, context, data[len('ssh_ssid:'):])
+    elif data.startswith('ssh_ssid_band:'):
+        parts_s = data[len('ssh_ssid_band:'):].rsplit(':', 1)
+        if len(parts_s) == 2 and parts_s[1] in ("2g", "5g", "both"):
+            await ssh_ssid_band(update, context, parts_s[0], parts_s[1])
     elif data.startswith('ssh_wifipass:'):
         cn = data[len('ssh_wifipass:'):]
         await ssh_wifipass_menu(update, context, cn)
@@ -12430,6 +12438,9 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     kb.append([
         InlineKeyboardButton("🔑 Сменить пароль WiFi", callback_data=f'ssh_wifipass:{cn}'),
     ])
+    kb.append([
+        InlineKeyboardButton("📶 Сменить имя сети (SSID)", callback_data=f'ssh_ssid:{cn}'),
+    ])
     if context.user_data.get(f'status_{cn}_wifi_clients') or context.user_data.get(f'status_{cn}_lan_clients'):
         kb.append([InlineKeyboardButton("🚫 Заблокировать", callback_data=f'ssh_mf_block:{cn}')])
     if context.user_data.get(f'status_{cn}_blocked'):
@@ -12682,6 +12693,103 @@ async def ssh_wifipass_receive(update: Update, context: ContextTypes.DEFAULT_TYP
         [InlineKeyboardButton("🔍 Обновить статус", callback_data=f'ssh_status:{cn}')],
         [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')],
     ]
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    return True
+
+def _ssid_cmd(band: str, name: str) -> str:
+    """Shell to set the WiFi network name. 'both' gives 5 GHz the same name
+    with a _5G suffix so clients can tell the bands apart."""
+    q = lambda v: "'" + v.replace("'", "'\\''") + "'"
+    name5 = name if band == "5g" else (name + "_5G")[:32] if band == "both" else ""
+    cmds = []
+    if band in ("2g", "both"):
+        cmds.append(f"nvram set rt_ssid={q(name)}")
+    if band in ("5g", "both"):
+        cmds.append(f"nvram set wl_ssid={q(name5 if band == 'both' else name)}")
+    cmds.append("nvram commit")
+    if band == "2g":
+        cmds.append("radio2_restart 2>/dev/null")
+    elif band == "5g":
+        cmds.append("radio5_restart 2>/dev/null")
+    else:
+        cmds.append("radio2_restart 2>/dev/null; radio5_restart 2>/dev/null")
+    cmds.append('echo "SSID_OK"')
+    return " && ".join(cmds)
+
+
+def _ssid_valid(name: str) -> str:
+    """'' if ok, else the reason."""
+    if not name:
+        return "имя пустое"
+    if len(name.encode("utf-8")) > 32:
+        return "длиннее 32 байт (кириллица считается за 2)"
+    if any(ord(ch) < 32 for ch in name):
+        return "недопустимые символы"
+    return ""
+
+
+async def ssh_ssid_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    q = update.callback_query
+    kb = [
+        [InlineKeyboardButton("📶 2.4GHz (без перезагрузки)", callback_data=f'ssh_ssid_band:{cn}:2g')],
+        [InlineKeyboardButton("📶 5GHz (⚠️ перезагрузка!)", callback_data=f'ssh_ssid_band:{cn}:5g')],
+        [InlineKeyboardButton("📶 Оба диапазона (⚠️ перезагрузка!)", callback_data=f'ssh_ssid_band:{cn}:both')],
+        [InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')],
+    ]
+    await safe_edit_text(q, context,
+        f"📶 <b>Сменить имя сети (SSID) на {cn}</b>\n\n"
+        "Выберите диапазон:\n"
+        "• 2.4GHz — применится сразу, без перезагрузки\n"
+        "• 5GHz — роутер перезагрузится!\n"
+        "• Оба — 5GHz получит то же имя с <code>_5G</code>, роутер перезагрузится!\n\n"
+        "Подключённые устройства отвалятся и подключатся заново уже к новому имени.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ssh_ssid_band(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str, band: str):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_ssh_ssid'] = True
+    context.user_data['ssh_ssid_cn'] = cn
+    context.user_data['ssh_ssid_band'] = band
+    band_label = {"2g": "2.4GHz", "5g": "5GHz", "both": "оба диапазона"}.get(band, band)
+    warn = "\n⚠️ <b>Роутер перезагрузится после смены!</b>" if band in ("5g", "both") else ""
+    await safe_edit_text(q, context,
+        f"📶 <b>Новое имя сети ({band_label}) для {cn}</b>\n\n"
+        f"Введите имя (до 32 символов латиницей, пробелы можно):{warn}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data=f'ssh_status:{cn}')]]))
+
+
+async def ssh_ssid_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get('await_ssh_ssid'):
+        return False
+    context.user_data.pop('await_ssh_ssid', None)
+    cn = context.user_data.pop('ssh_ssid_cn', None)
+    band = context.user_data.pop('ssh_ssid_band', '2g')
+    name = (update.message.text or "").strip()
+    if not cn:
+        await update.message.reply_text("Ошибка: роутер не выбран.")
+        return True
+    why = _ssid_valid(name)
+    if why:
+        context.user_data.update(await_ssh_ssid=True, ssh_ssid_cn=cn, ssh_ssid_band=band)
+        await update.message.reply_text(f"❌ Не подходит: {why}. Введите другое имя:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data=f'ssh_status:{cn}')]]))
+        return True
+    msg = await update.message.reply_text(f"📶 Меняю имя сети на <b>{cn}</b>...", parse_mode="HTML")
+    ok, out = await asyncio.to_thread(router_ssh_exec, cn, _ssid_cmd(band, name))
+    if ok and "SSID_OK" in out:
+        if band == "both":
+            shown = f"2.4GHz: <code>{escape(name)}</code>\n5GHz: <code>{escape((name + '_5G')[:32])}</code>"
+        else:
+            shown = f"<code>{escape(name)}</code>"
+        warn = "\n⚠️ Роутер перезагружается..." if band in ("5g", "both") else ""
+        text = f"✅ Имя сети изменено на <b>{cn}</b>\n{shown}{warn}"
+    else:
+        text = f"❌ Ошибка смены имени на <b>{cn}</b>: {escape((out or '')[:200])}"
+    kb = [[InlineKeyboardButton("🔍 Обновить статус", callback_data=f'ssh_status:{cn}')],
+          [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     return True
 
@@ -14289,6 +14397,8 @@ HELP_TEXT = f"""
     📋 DNS-лог вкл/выкл. Кнопки:
       🔑 Сменить пароль WiFi — 2.4 / 5 ГГц / оба
         (⚠️ смена 5 ГГц перезагружает роутер)
+      📶 Сменить имя сети (SSID) — так же; «оба»
+        даёт 5 ГГц то же имя с _5G
       🚫 Заблокировать / ✅ Разблокировать
         устройство (MAC-фильтр Padavan,
         без перезагрузки)
