@@ -8005,6 +8005,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await dla_pattern_receive(update, context); return
     if context.user_data.get('await_dla_ren'):
         await dla_rename_receive(update, context); return
+    if context.user_data.get('await_dla_bc'):
+        await dla_bc_receive(update, context); return
     # SSH WiFi password change text input
     if context.user_data.get('await_ssh_wifipass'):
         await ssh_wifipass_receive(update, context); return
@@ -9230,6 +9232,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await dla_token_start(update, context)
     elif data == 'dla_add':
         await dla_add_start(update, context)
+    elif data == 'dla_bc':
+        await dla_bc_menu(update, context)
+    elif data.startswith('dla_bc_to:'):
+        await dla_bc_to(update, context, data[len('dla_bc_to:'):])
+    elif data == 'dla_bc_send':
+        await dla_bc_send(update, context)
     elif data == 'dla_log':
         await dla_log_view(update, context)
     elif data == 'dla_notify':
@@ -14698,6 +14706,9 @@ HELP_TEXT = f"""
   Каждое нажатие проверяет, что роутер его.
   📜 Журнал — все действия дилеров (пароли не
   пишутся); 🔔 уведомления вам — вкл/выкл.
+  📢 Рассылка — сообщение всем или одному
+  дилеру через дилерский бот, с предпросмотром
+  и отчётом, кому не доставлено.
   Об оффлайне дилерам не сообщается.
 
 🖥️ SSH Роутеры
@@ -22976,6 +22987,8 @@ async def dla_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
         lines += ["", note]
     kb.append([InlineKeyboardButton("➕ Добавить дилера", callback_data="dla_add"),
                InlineKeyboardButton("📜 Журнал", callback_data="dla_log")])
+    if d["dealers"]:
+        kb.append([InlineKeyboardButton("📢 Рассылка дилерам", callback_data="dla_bc")])
     kb.append([InlineKeyboardButton("🤖 Токен дилерского бота", callback_data="dla_token"),
                InlineKeyboardButton("🔕 Выкл уведомления" if d.get("notify") else "🔔 Вкл уведомления",
                                     callback_data="dla_notify")])
@@ -22999,6 +23012,114 @@ async def dla_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     log = dealer_log_read()[-25:]
     lines = ["📜 <b>Журнал дилеров</b> (последние 25)", ""] + (_dla_log_lines(log) or ["Пусто."])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_dla_back())
+
+
+# --- broadcast to dealers (through the dealer bot) ---------------------------
+DLA_BC_PREFIX = "📢 Сообщение от администратора:\n\n"
+DLA_BC_MAX = 3800
+
+
+async def dla_bc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    context.user_data.pop("dla_bc_draft", None)
+    d = dealers_load()
+    if _dealer_app is None:
+        await dla_menu(update, context, "⚠️ Дилерский бот не запущен — рассылка невозможна.")
+        return
+    kb = [[InlineKeyboardButton(f"👥 Всем дилерам ({len(d['dealers'])})", callback_data="dla_bc_to:all")]]
+    for uid, dl in sorted(d["dealers"].items(), key=lambda x: x[1].get("name", "")):
+        kb.append([InlineKeyboardButton(f"👤 {dl.get('name', uid)}", callback_data=f"dla_bc_to:{uid}")])
+    kb.append([InlineKeyboardButton("◀️ Дилеры", callback_data="dla_menu")])
+    await safe_edit_text(q, context, "📢 <b>Рассылка</b>\nКому отправить?", parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+def _dla_bc_targets(target: str) -> list:
+    d = dealers_load()["dealers"]
+    if target == "all":
+        return sorted(d, key=lambda u: d[u].get("name", ""))
+    return [target] if target in d else []
+
+
+def _dla_bc_who(target: str) -> str:
+    if target == "all":
+        return f"всем дилерам ({len(_dla_bc_targets('all'))})"
+    dl = dealer_get(target) or {}
+    return dl.get("name", target)
+
+
+async def dla_bc_to(update: Update, context: ContextTypes.DEFAULT_TYPE, target: str):
+    q = update.callback_query
+    if not _dla_bc_targets(target):
+        await dla_menu(update, context, "Дилер не найден.")
+        return
+    _clear_awaits(context)
+    context.user_data["await_dla_bc"] = target
+    await safe_edit_text(q, context,
+        f"📢 Рассылка: <b>{escape(_dla_bc_who(target))}</b>\n\nНапишите сообщение одним текстом "
+        f"(до {DLA_BC_MAX} символов). Перед отправкой покажу, как оно будет выглядеть.",
+        parse_mode="HTML", reply_markup=_dla_back("dla_bc", "❌ Отмена"))
+
+
+async def dla_bc_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = context.user_data.pop("await_dla_bc", None)
+    text = (update.message.text or "").strip()
+    if not target or not _dla_bc_targets(target):
+        await update.message.reply_text("Рассылка устарела — начните заново.", reply_markup=_dla_back())
+        return
+    if not text or len(text) > DLA_BC_MAX:
+        context.user_data["await_dla_bc"] = target
+        await update.message.reply_text(f"Нужен текст 1–{DLA_BC_MAX} символов. Ещё раз:",
+                                        reply_markup=_dla_back("dla_bc", "❌ Отмена"))
+        return
+    context.user_data["dla_bc_draft"] = {"target": target, "text": text}
+    await update.message.reply_text(
+        f"👁 <b>Так увидит {escape(_dla_bc_who(target))}:</b>\n\n"
+        f"<blockquote>{escape(DLA_BC_PREFIX + text)}</blockquote>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Отправить", callback_data="dla_bc_send")],
+                                           [InlineKeyboardButton("✏️ Изменить текст", callback_data=f"dla_bc_to:{target}")],
+                                           [InlineKeyboardButton("❌ Отмена", callback_data="dla_menu")]]))
+
+
+async def dla_bc_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    draft = context.user_data.pop("dla_bc_draft", None)   # one draft = one send (no double sends)
+    if not draft:
+        await dla_menu(update, context, "Нечего отправлять — черновик уже отправлен или устарел.")
+        return
+    if _dealer_app is None:
+        await dla_menu(update, context, "⚠️ Дилерский бот не запущен — ничего не отправлено.")
+        return
+    targets = _dla_bc_targets(draft["target"])
+    await safe_edit_text(q, context, f"📢 Отправляю ({len(targets)})...")
+    ok_names, bad = [], []
+    for uid in targets:
+        name = (dealer_get(uid) or {}).get("name", uid)
+        try:
+            # plain text: whatever the admin typed is shown as is, no markup surprises
+            await _dealer_app.bot.send_message(int(uid), DLA_BC_PREFIX + draft["text"])
+            ok_names.append(name)
+        except Exception as e:
+            low = str(e).lower()
+            why = ("не нажал Start или заблокировал бота" if "forbidden" in low or "chat not found" in low
+                   or "blocked" in low else str(e)[:80])
+            bad.append(f"{name} — {why}")
+        await asyncio.sleep(0.1)
+    try:
+        log = dealer_log_read()
+        log.append({"ts": int(time.time()), "uid": "admin", "name": "Админ", "cn": "—",
+                    "what": f"рассылка ({len(ok_names)}/{len(targets)}): {draft['text'][:60]}", "ok": not bad})
+        atomic_write(DEALER_LOG_FILE, json.dumps(log[-500:], ensure_ascii=False))
+    except Exception:
+        pass
+    lines = [f"📢 <b>Рассылка:</b> доставлено {len(ok_names)} из {len(targets)}"]
+    if ok_names:
+        lines.append("✅ " + escape(", ".join(ok_names)))
+    if bad:
+        lines.append("❌ Не доставлено:")
+        lines += [f"  • {escape(b)}" for b in bad]
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_dla_back())
 
 
