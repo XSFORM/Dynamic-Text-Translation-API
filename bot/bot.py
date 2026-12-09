@@ -191,11 +191,122 @@ _OUI_VENDORS = {
     "50:A4:D0": "Mercusys", "94:83:C4": "Mercusys",
 }
 
+# Full IEEE list (~35k prefixes) downloaded by the bot itself and refreshed
+# monthly; the hand table above stays first (nicer names) and is the fallback.
+OUI_DB_FILE = "/root/monitor_bot/oui.json"
+OUI_SOURCES = (
+    "https://standards-oui.ieee.org/oui/oui.csv",
+    "https://www.wireshark.org/download/automated/data/manuf",
+)
+OUI_REFRESH_S = 30 * 24 * 3600
+_oui_db = None   # {"AABBCC": "Vendor"} loaded lazily
+
+
+def _short_vendor(name: str) -> str:
+    """'TP-LINK TECHNOLOGIES CO.,LTD.' -> 'TP-LINK', 'Apple, Inc.' -> 'Apple'."""
+    n = " ".join((name or "").split())
+    junk = re.compile(r"[\s,.]*\b(co|company|corp|corporation|inc|incorporated|ltd|limited|llc|"
+                      r"gmbh|ag|s\.?a|s\.?p\.?a|b\.?v|oy|ab|pte|pvt|plc|kg|"
+                      r"technologies|technology|tech|electronics|electronic|communications?|"
+                      r"international|industrial|group|holdings?)\b\.?[\s,.]*$", re.I)
+    prev = None
+    while prev != n:
+        prev = n
+        n = junk.sub("", n).strip(" ,.-&")
+    return (n or (name or "").strip())[:28]
+
+
+def _parse_oui_text(text: str) -> dict:
+    """IEEE oui.csv or Wireshark manuf -> {"AABBCC": "Vendor"} (24-bit prefixes only)."""
+    import csv, io
+    out = {}
+    if text.lstrip().startswith("Registry,"):
+        for row in csv.reader(io.StringIO(text)):
+            if len(row) >= 3 and row[0] == "MA-L" and re.fullmatch(r"[0-9A-Fa-f]{6}", row[1] or ""):
+                out[row[1].upper()] = _short_vendor(row[2])
+    else:
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            f = line.split("\t")
+            pre = f[0].strip()
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){2}", pre):
+                continue           # skip /28, /36 blocks
+            long_name = f[2] if len(f) > 2 and f[2].strip() else (f[1] if len(f) > 1 else "")
+            if long_name.strip():
+                out[pre.replace(":", "").upper()] = _short_vendor(long_name)
+    return out
+
+
+def _oui_load() -> dict:
+    global _oui_db
+    if _oui_db is None:
+        try:
+            with open(OUI_DB_FILE, encoding="utf-8") as f:
+                _oui_db = json.load(f).get("db", {})
+        except Exception:
+            _oui_db = {}
+    return _oui_db
+
+
+def oui_refresh() -> tuple:
+    """Blocking. Download the full list (first source that works) and save it.
+    Returns (ok, info)."""
+    global _oui_db
+    errs = []
+    for url in OUI_SOURCES:
+        try:
+            r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
+            r.raise_for_status()
+            db = _parse_oui_text(r.text)
+            if len(db) < 10000:
+                errs.append(f"{url}: мало записей ({len(db)})")
+                continue
+            atomic_write(OUI_DB_FILE, json.dumps({"ts": int(time.time()), "src": url, "db": db},
+                                                 ensure_ascii=False, separators=(",", ":")))
+            _oui_db = db
+            return True, f"{len(db)} префиксов"
+        except Exception as e:
+            errs.append(f"{url}: {type(e).__name__}")
+    return False, "; ".join(errs)
+
+
+async def oui_updater(app):
+    """Fetch the list soon after start if missing/old, then once a month."""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            with open(OUI_DB_FILE, encoding="utf-8") as f:
+                age = time.time() - json.load(f).get("ts", 0)
+        except Exception:
+            age = OUI_REFRESH_S
+        if age >= OUI_REFRESH_S:
+            ok, info = await asyncio.to_thread(oui_refresh)
+            logger.info("OUI refresh: %s %s", ok, info)
+            await asyncio.sleep(OUI_REFRESH_S if ok else 6 * 3600)
+        else:
+            await asyncio.sleep(max(3600, OUI_REFRESH_S - age))
+
+
+def _mac_is_random(mac: str) -> bool:
+    """Locally administered MAC (2nd hex digit 2/6/A/E): phones' private
+    per-network addresses. No vendor exists for these."""
+    m = (mac or "").replace(":", "").replace("-", "")
+    return len(m) == 12 and m[1].upper() in "26AE"
+
+
 def _oui_vendor(mac: str) -> str:
-    """Lookup vendor by MAC OUI (first 3 bytes)."""
-    mac = mac.upper().replace("-", ":")
+    """Lookup vendor by MAC OUI (first 3 bytes): hand table, then the IEEE list."""
+    mac = (mac or "").upper().replace("-", ":")
     oui = mac[:8]
-    return _OUI_VENDORS.get(oui, "")
+    return _OUI_VENDORS.get(oui) or _oui_load().get(oui.replace(":", ""), "")
+
+
+def _mac_label(mac: str) -> str:
+    """Vendor, '🎲 случайный MAC', or ''."""
+    if _mac_is_random(mac):
+        return "🎲 случайный MAC"
+    return _oui_vendor(mac)
 ISP_LIST = ["agts", "telekom"]
 ISP_PPTP_FILES = {"agts": RR_PPTP_IP_FILE_AGTS, "telekom": RR_PPTP_IP_FILE_TELEKOM}
 RR_EMERGENCY_OEC_FILE = "/var/www/html/router/emergency_oec.txt"
@@ -12402,7 +12513,9 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         def _fmt_client_html(cl_str):
             ip_a, name_a, mac_a = _parse_client(cl_str)
             name_disp = escape(name_a) if name_a != '*' else '—'
-            return f"<code>{escape(ip_a)}</code>  {name_disp}\n      <code>{escape(mac_a)}</code>"
+            lbl = _mac_label(mac_a) if mac_a else ""
+            lbl = f" · {escape(lbl)}" if lbl else ""
+            return f"<code>{escape(ip_a)}</code>  {name_disp}\n      <code>{escape(mac_a)}</code>{lbl}"
         # Gateway (upstream router/bridge) with OUI vendor
         if gateway_line:
             gw_parts = gateway_line.split()
@@ -12431,7 +12544,7 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if blocked_macs:
             parts.append(f"\n🚫 <b>Чёрный список ({len(blocked_macs)}):</b>")
             for bm_mac, bm_name in blocked_macs:
-                vendor = _oui_vendor(bm_mac)
+                vendor = _mac_label(bm_mac)
                 name_str = bm_name if bm_name and bm_name != '*' else ""
                 vendor_str = vendor if vendor else ""
                 extra = ""
@@ -22103,6 +22216,7 @@ def main():
     loop.create_task(shaping_watch(app))
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
+    loop.create_task(oui_updater(app))
     app.run_polling()
 
 if __name__ == '__main__':
