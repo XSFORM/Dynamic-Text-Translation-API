@@ -4090,6 +4090,10 @@ async def check_new_connections(app: Application):
                 if online_count >= MIN_ONLINE_ALERT:
                     last_alert_time = 0
             clients_last_online = set(online_names)
+            try:
+                router_seen_mark(get_online_clients())
+            except Exception:
+                pass
             await asyncio.sleep(10)
         except Exception as e:
             print(f"[monitor] {e}")
@@ -7254,6 +7258,7 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "aws_accounts.json": AWS_ACCOUNTS_FILE,
         "aws_blacklist.json": AWS_BL_FILE,
         "aws_settings.json": AWS_SETTINGS_FILE,
+        "dealers.json": DEALERS_FILE,
     }
 
     tmp_path = None
@@ -7541,6 +7546,7 @@ def _ssh_menu_kb(count: int) -> list:
         [InlineKeyboardButton("📶 Спидтест", callback_data='ssh_speed_menu')],
         [InlineKeyboardButton("🏷 ISP тег роутера", callback_data='ssh_isp_tag')],
         [InlineKeyboardButton("👁 Ожидание онлайн", callback_data='cn_watch_menu')],
+        [InlineKeyboardButton("👥 Дилеры", callback_data='dla_menu')],
         [InlineKeyboardButton("🏠 В главное меню", callback_data='home')],
     ]
 
@@ -7991,6 +7997,14 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await ssh_chpass_receive(update, context); return
     if context.user_data.get('await_ssh_stdpass'):
         await ssh_stdpass_receive(update, context); return
+    if context.user_data.get('await_dla_token'):
+        await dla_token_receive(update, context); return
+    if context.user_data.get('await_dla_add'):
+        await dla_add_receive(update, context); return
+    if context.user_data.get('await_dla_pat'):
+        await dla_pattern_receive(update, context); return
+    if context.user_data.get('await_dla_ren'):
+        await dla_rename_receive(update, context); return
     # SSH WiFi password change text input
     if context.user_data.get('await_ssh_wifipass'):
         await ssh_wifipass_receive(update, context); return
@@ -9210,6 +9224,41 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_text(q, context, "Роутер не найден.")
 
     # --- Change password callbacks ---
+    elif data == 'dla_menu':
+        await dla_menu(update, context)
+    elif data == 'dla_token':
+        await dla_token_start(update, context)
+    elif data == 'dla_add':
+        await dla_add_start(update, context)
+    elif data == 'dla_notify':
+        await dla_notify_toggle(update, context)
+    elif data == 'dla_startbot':
+        await dla_start_bot(update, context)
+    elif data.startswith('dla_d:'):
+        await dla_dealer_view(update, context, data[len('dla_d:'):])
+    elif data.startswith('dla_sel:'):
+        # fresh from the dealer card: start from what is saved
+        context.user_data.pop(f"dla_sel_{data[len('dla_sel:'):]}", None)
+        await dla_select(update, context, data[len('dla_sel:'):])
+    elif data.startswith('dla_selv:'):
+        # back to the list mid-edit (after «по букве»): keep the ticks
+        await dla_select(update, context, data[len('dla_selv:'):])
+    elif data.startswith('dla_tog:'):
+        uid_t, cn_t = data[len('dla_tog:'):].split(':', 1)
+        await dla_toggle(update, context, uid_t, cn_t)
+    elif data.startswith('dla_pat:'):
+        await dla_pattern_start(update, context, data[len('dla_pat:'):])
+    elif data.startswith('dla_clr:'):
+        context.user_data[f"dla_sel_{data[len('dla_clr:'):]}"] = []
+        await dla_select(update, context, data[len('dla_clr:'):])
+    elif data.startswith('dla_save:'):
+        await dla_save(update, context, data[len('dla_save:'):])
+    elif data.startswith('dla_ren:'):
+        await dla_rename_start(update, context, data[len('dla_ren:'):])
+    elif data.startswith('dla_delyes:'):
+        await dla_delete(update, context, data[len('dla_delyes:'):], True)
+    elif data.startswith('dla_del:'):
+        await dla_delete(update, context, data[len('dla_del:'):], False)
     elif data == 'ssh_fullsetup_select':
         await ssh_select_router(update, context, 'ssh_fullsetup')
     elif data.startswith('ssh_fullsetup_go:'):
@@ -13578,13 +13627,14 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "aws_accounts.json": AWS_ACCOUNTS_FILE,
                 "aws_blacklist.json": AWS_BL_FILE,
                 "aws_settings.json": AWS_SETTINGS_FILE,
+                "dealers.json": DEALERS_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
                 if os.path.exists(src):
                     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                     shutil.copy2(src, dest_path)
-                    if arcname in ("aws_accounts.json", "aws_settings.json"):
+                    if arcname in ("aws_accounts.json", "aws_settings.json", "dealers.json"):
                         os.chmod(dest_path, 0o600)   # AWS secret keys / root password
                     restored.append(arcname)
 
@@ -22182,15 +22232,535 @@ async def pptp_fwd_status(update: Update, context: ContextTypes.DEFAULT_TYPE, ip
 
 
 # =====================================================================
+#  DEALERS — separate Telegram bot for dealers (same process)
+# =====================================================================
+# Dealers get their own bot (one token for all dealers). It is a separate
+# Application with ONLY the dl_* handlers below registered — none of the
+# admin handlers exist there, so no bug in a menu can hand a dealer AWS,
+# deploy or passwords. Every action re-checks that the router belongs to
+# the dealer who pressed the button: callback data is never trusted.
+DEALERS_FILE = "/root/monitor_bot/dealers.json"
+ROUTER_SEEN_FILE = "/root/monitor_bot/router_seen.json"
+_DL_TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,50}$")
+_dealer_app = None
+_dealer_username = ""
+_router_seen = None
+_router_seen_saved = 0.0
+
+
+# --- last seen online -------------------------------------------------
+def router_seen_load() -> dict:
+    global _router_seen
+    if _router_seen is None:
+        try:
+            with open(ROUTER_SEEN_FILE, encoding="utf-8") as f:
+                _router_seen = json.load(f)
+        except Exception:
+            _router_seen = {}
+    return _router_seen
+
+
+def router_seen_mark(online, now: float = None, force: bool = False):
+    """Remember when each online router was last seen; saved at most once a minute."""
+    global _router_seen_saved
+    now = now or time.time()
+    seen = router_seen_load()
+    for cn in online:
+        seen[cn] = int(now)
+    if force or now - _router_seen_saved >= 60:
+        try:
+            atomic_write(ROUTER_SEEN_FILE, json.dumps(seen, ensure_ascii=False))
+            _router_seen_saved = now
+        except Exception:
+            pass
+
+
+def _fmt_ago(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 3600:
+        return f"{max(1, s // 60)} мин"
+    if s < 86400:
+        return f"{s // 3600} ч"
+    return f"{s // 86400} дн"
+
+
+# --- storage ------------------------------------------------------------
+def dealers_load() -> dict:
+    """{"token": str, "notify": bool, "dealers": {"<tg id>": {"name", "routers": [cn], "added"}}}"""
+    try:
+        with open(DEALERS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d.setdefault("token", "")
+    d.setdefault("notify", True)
+    if not isinstance(d.get("dealers"), dict):
+        d["dealers"] = {}
+    return d
+
+
+def dealers_save(d: dict):
+    # holds the dealer bot token
+    atomic_write(DEALERS_FILE, json.dumps(d, ensure_ascii=False, indent=1), mode=0o600)
+
+
+def dealer_get(uid) -> dict:
+    return dealers_load()["dealers"].get(str(uid))
+
+
+def dealer_routers(uid) -> list:
+    """The dealer's routers that still exist, naturally sorted."""
+    dl = dealer_get(uid)
+    if not dl:
+        return []
+    known = load_routers()
+    return sorted((cn for cn in dl.get("routers", []) if cn in known), key=_natural_key)
+
+
+def dealer_owns(uid, cn: str) -> bool:
+    return cn in dealer_routers(uid)
+
+
+def dealer_of_router(cn: str):
+    for uid, dl in dealers_load()["dealers"].items():
+        if cn in dl.get("routers", []):
+            return uid
+    return None
+
+
+# --- dealer bot lifecycle ------------------------------------------------
+async def dealer_bot_start(token: str = None) -> tuple:
+    """Start the dealer bot with the saved token (or `token`). (ok, info)."""
+    global _dealer_app, _dealer_username
+    token = token or dealers_load().get("token", "")
+    if not token:
+        return False, "токен не задан"
+    if token == TOKEN:
+        return False, "это токен админского бота — нужен отдельный бот"
+    await dealer_bot_stop()
+    try:
+        dapp = Application.builder().token(token).build()
+        dapp.add_handler(CommandHandler("start", dl_start))
+        dapp.add_handler(CallbackQueryHandler(dl_button))
+        dapp.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, dl_text))
+        await dapp.initialize()                       # getMe: checks the token
+        await dapp.start()
+        await dapp.updater.start_polling(drop_pending_updates=True)
+        await dapp.bot.set_my_commands([("start", "Мои роутеры")])
+        _dealer_app = dapp
+        _dealer_username = dapp.bot.username or ""
+        return True, f"@{_dealer_username}"
+    except Exception as e:
+        _dealer_app = None
+        _dealer_username = ""
+        return False, f"{type(e).__name__}: {str(e)[:200]}"
+
+
+async def dealer_bot_stop():
+    global _dealer_app, _dealer_username
+    dapp, _dealer_app, _dealer_username = _dealer_app, None, ""
+    if dapp is None:
+        return
+    for step in (lambda: dapp.updater.stop(), lambda: dapp.stop(), lambda: dapp.shutdown()):
+        try:
+            await step()
+        except Exception:
+            pass
+
+
+# --- dealer bot: handlers (the ONLY ones registered there) -----------------
+def _dl_deny_text(uid) -> str:
+    return (f"⛔ Нет доступа.\n\nВаш Telegram ID: <code>{uid}</code>\n"
+            f"Отправьте его администратору, чтобы он открыл вам доступ.")
+
+
+async def dl_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not dealer_get(uid):
+        await update.message.reply_text(_dl_deny_text(uid), parse_mode="HTML")
+        return
+    text, kb = dl_list_view(uid)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+def dl_list_view(uid) -> tuple:
+    dl = dealer_get(uid) or {}
+    cns = dealer_routers(uid)
+    online = get_online_clients()
+    seen = router_seen_load()
+    now = time.time()
+    on = [cn for cn in cns if cn in online]
+    lines = [f"📋 <b>Роутеры — {escape(dl.get('name', ''))}</b>",
+             f"🟢 {len(on)} · 🔴 {len(cns) - len(on)}", ""]
+    kb, row = [], []
+    for cn in cns:
+        if cn in online:
+            lines.append(f"🟢 {escape(cn)}")
+        else:
+            ts = seen.get(cn)
+            ago = f" — был {_fmt_ago(now - ts)} назад" if ts else " — давно не был"
+            lines.append(f"🔴 {escape(cn)}{ago}")
+        row.append(InlineKeyboardButton(("🟢 " if cn in online else "🔴 ") + cn, callback_data=f"dl_r:{cn}"))
+        if len(row) == 3:
+            kb.append(row); row = []
+    if row:
+        kb.append(row)
+    if not cns:
+        lines.append("Роутеров пока нет — их назначает администратор.")
+    kb.append([InlineKeyboardButton("🔄 Обновить", callback_data="dl_list")])
+    return "\n".join(lines), kb
+
+
+async def _dl_edit(q, text, **kwargs):
+    """Edit the dealer's message; ignore «message is not modified»."""
+    try:
+        await q.edit_message_text(text, **kwargs)
+    except Exception as e:
+        if "not modified" not in str(e):
+            raise
+
+
+async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not dealer_get(uid):
+        await q.answer("Нет доступа", show_alert=True)
+        return
+    data = q.data or ""
+    await q.answer()
+    if data == "dl_list":
+        text, kb = dl_list_view(uid)
+        await _dl_edit(q, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    if data.startswith("dl_r:"):
+        cn = data[5:]
+        if not dealer_owns(uid, cn):
+            await _dl_edit(q, "⛔ Это не ваш роутер.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Мои роутеры", callback_data="dl_list")]]))
+            return
+        await _dl_edit(q, f"🔧 <b>{escape(cn)}</b>\n\nДействия с роутером появятся на следующем этапе.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Мои роутеры", callback_data="dl_list")]]))
+        return
+
+
+async def dl_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not dealer_get(uid):
+        await update.message.reply_text(_dl_deny_text(uid), parse_mode="HTML")
+        return
+    text, kb = dl_list_view(uid)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+# --- admin side: «👥 Дилеры» -----------------------------------------------
+def _dla_back(cb="dla_menu", label="◀️ Дилеры"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=cb)]])
+
+
+async def dla_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    q = update.callback_query
+    d = dealers_load()
+    if _dealer_app is not None:
+        bot_line = f"🟢 работает: @{escape(_dealer_username)}"
+    elif d.get("token"):
+        bot_line = "🔴 токен задан, но бот не запущен"
+    else:
+        bot_line = "❌ токен не задан"
+    lines = ["👥 <b>Дилеры</b>", f"Дилерский бот: {bot_line}",
+             f"Уведомления о действиях дилеров: {'🔔 вкл' if d.get('notify') else '🔕 выкл'}", ""]
+    kb = []
+    for uid, dl in sorted(d["dealers"].items(), key=lambda x: x[1].get("name", "")):
+        n = len([cn for cn in dl.get("routers", []) if cn in load_routers()])
+        lines.append(f"• {escape(dl.get('name', uid))} — роутеров: {n}")
+        kb.append([InlineKeyboardButton(f"👤 {dl.get('name', uid)} ({n})", callback_data=f"dla_d:{uid}")])
+    if not d["dealers"]:
+        lines.append("Дилеров пока нет.")
+    if note:
+        lines += ["", note]
+    kb.append([InlineKeyboardButton("➕ Добавить дилера", callback_data="dla_add")])
+    kb.append([InlineKeyboardButton("🤖 Токен дилерского бота", callback_data="dla_token"),
+               InlineKeyboardButton("🔕 Выкл уведомления" if d.get("notify") else "🔔 Вкл уведомления",
+                                    callback_data="dla_notify")])
+    if d.get("token") and _dealer_app is None:
+        kb.append([InlineKeyboardButton("▶️ Запустить дилерский бот", callback_data="dla_startbot")])
+    kb.append([InlineKeyboardButton("◀️ SSH Роутеры", callback_data="ssh_routers")])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def dla_token_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_dla_token'] = True
+    await safe_edit_text(q, context,
+        "🤖 <b>Токен дилерского бота</b>\n\n"
+        "1. В @BotFather: /newbot → придумайте имя (например «VPN Дилер») и username.\n"
+        "2. Пришлите сюда токен, который он выдаст. Сообщение сразу удалю.\n\n"
+        "Нужен <b>отдельный</b> бот, не этот.",
+        parse_mode="HTML", reply_markup=_dla_back("dla_menu", "❌ Отмена"))
+
+
+async def dla_token_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_dla_token', None)
+    token = (update.message.text or "").strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if not _DL_TOKEN_RE.match(token):
+        context.user_data['await_dla_token'] = True
+        await update.message.reply_text("Сообщение удалено. Это не похоже на токен бота. Ещё раз:",
+                                        reply_markup=_dla_back("dla_menu", "❌ Отмена"))
+        return
+    msg = await update.message.reply_text("Сообщение удалено. 🔍 Проверяю токен и запускаю бота...")
+    ok, info = await dealer_bot_start(token)
+    if not ok:
+        # bring the old bot back if there was one
+        await dealer_bot_start()
+        await msg.edit_text(f"🔴 Не запустился, токен НЕ сохранён:\n<code>{escape(info)}</code>",
+                            parse_mode="HTML", reply_markup=_dla_back())
+        return
+    d = dealers_load()
+    d["token"] = token
+    dealers_save(d)
+    await msg.edit_text(f"✅ Дилерский бот запущен: {escape(info)}\n\n"
+                        f"Дайте дилерам ссылку: https://t.me/{escape(_dealer_username)}\n"
+                        f"Дилер жмёт Start, бот покажет ему его Telegram ID — добавьте его через «➕ Добавить дилера».",
+                        parse_mode="HTML", reply_markup=_dla_back(), disable_web_page_preview=True)
+
+
+async def dla_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_dla_add'] = {"step": "id"}
+    hint = (f"Пусть дилер откроет @{escape(_dealer_username)} и нажмёт Start — бот покажет ему ID."
+            if _dealer_username else "ID можно узнать, например, у @userinfobot.")
+    await safe_edit_text(q, context, f"➕ <b>Новый дилер</b>\n\nШаг 1/2. Пришлите Telegram ID дилера (только цифры).\n{hint}",
+                         parse_mode="HTML", reply_markup=_dla_back("dla_menu", "❌ Отмена"))
+
+
+async def dla_add_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = context.user_data.get('await_dla_add') or {}
+    text = (update.message.text or "").strip()
+    cancel = _dla_back("dla_menu", "❌ Отмена")
+    if st.get("step") == "id":
+        if not re.fullmatch(r"\d{5,15}", text):
+            await update.message.reply_text("Нужен числовой Telegram ID. Ещё раз:", reply_markup=cancel)
+            return
+        if int(text) == ADMIN_ID:
+            await update.message.reply_text("Это ваш собственный ID. Пришлите ID дилера:", reply_markup=cancel)
+            return
+        if dealer_get(text):
+            context.user_data.pop('await_dla_add', None)
+            await update.message.reply_text("Такой дилер уже есть.", reply_markup=_dla_back(f"dla_d:{text}", "👤 Открыть"))
+            return
+        context.user_data['await_dla_add'] = {"step": "name", "uid": text}
+        await update.message.reply_text("Шаг 2/2. Имя дилера (например «Сердар»):", reply_markup=cancel)
+        return
+    if st.get("step") == "name":
+        if not text or len(text) > 30:
+            await update.message.reply_text("Имя 1–30 символов. Ещё раз:", reply_markup=cancel)
+            return
+        context.user_data.pop('await_dla_add', None)
+        d = dealers_load()
+        d["dealers"][st["uid"]] = {"name": text, "routers": [],
+                                   "added": datetime.now(TM_TZ).strftime("%Y-%m-%d %H:%M")}
+        dealers_save(d)
+        await update.message.reply_text(
+            f"✅ Дилер <b>{escape(text)}</b> добавлен. Теперь назначьте ему роутеры.", parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("☑️ Роутеры дилера", callback_data=f"dla_sel:{st['uid']}")],
+                                               [InlineKeyboardButton("◀️ Дилеры", callback_data="dla_menu")]]))
+        return
+    context.user_data.pop('await_dla_add', None)
+
+
+async def dla_dealer_view(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str, note: str = ""):
+    q = update.callback_query
+    dl = dealer_get(uid)
+    if not dl:
+        await dla_menu(update, context, "Дилер не найден.")
+        return
+    cns = dealer_routers(uid)
+    lines = [f"👤 <b>{escape(dl.get('name', uid))}</b>", f"Telegram ID: <code>{uid}</code>",
+             f"Добавлен: {dl.get('added', '?')}", "",
+             f"Роутеры ({len(cns)}): " + (", ".join(escape(c) for c in cns) if cns else "нет")]
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("☑️ Роутеры", callback_data=f"dla_sel:{uid}"),
+           InlineKeyboardButton("✏️ Имя", callback_data=f"dla_ren:{uid}")],
+          [InlineKeyboardButton("🗑 Удалить дилера", callback_data=f"dla_del:{uid}")],
+          [InlineKeyboardButton("◀️ Дилеры", callback_data="dla_menu")]]
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def dla_select(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str):
+    """Checkbox list of routers for one dealer (saved on «Сохранить»)."""
+    q = update.callback_query
+    d = dealers_load()
+    if uid not in d["dealers"]:
+        await dla_menu(update, context, "Дилер не найден.")
+        return
+    key = f"dla_sel_{uid}"
+    if key not in context.user_data:
+        context.user_data[key] = list(d["dealers"][uid].get("routers", []))
+    sel = context.user_data[key]
+    routers = load_routers()
+    online = get_online_clients()
+    kb, row = [], []
+    for cn in sorted(routers, key=_natural_key):
+        other = next((o for o, x in d["dealers"].items() if o != uid and cn in x.get("routers", [])), None)
+        mark = "☑️" if cn in sel else "☐"
+        note = f" [{d['dealers'][other].get('name', '')[:8]}]" if other else ""
+        cb = f"dla_tog:{uid}:{cn}"
+        if len(cb.encode()) > 64:
+            continue
+        row.append(InlineKeyboardButton(f"{mark} {'🟢' if cn in online else '🔴'}{cn}{note}", callback_data=cb))
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row:
+        kb.append(row)
+    kb.append([InlineKeyboardButton("⚡ Отметить по букве", callback_data=f"dla_pat:{uid}"),
+               InlineKeyboardButton("✖️ Снять всё", callback_data=f"dla_clr:{uid}")])
+    kb.append([InlineKeyboardButton(f"✅ Сохранить ({len(sel)})", callback_data=f"dla_save:{uid}")])
+    kb.append([InlineKeyboardButton("◀️ Назад без сохранения", callback_data=f"dla_d:{uid}")])
+    await safe_edit_text(q, context,
+        f"☑️ <b>Роутеры дилера {escape(d['dealers'][uid].get('name', uid))}</b>\n"
+        f"Выбрано: <b>{len(sel)}</b>. В [скобках] — уже у другого дилера (при сохранении перейдёт к этому).",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def dla_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str, cn: str):
+    sel = context.user_data.setdefault(f"dla_sel_{uid}", list((dealer_get(uid) or {}).get("routers", [])))
+    if cn in sel:
+        sel.remove(cn)
+    elif cn in load_routers():
+        sel.append(cn)
+    await dla_select(update, context, uid)
+
+
+def dla_pattern_match(prefix: str, names) -> list:
+    """'S' -> S1, S2, S10 ... (letter(s) + digits only, case-sensitive):
+    never sylap-22, s25s or posol_24."""
+    rx = re.compile(r"^" + re.escape(prefix) + r"\d+$")
+    return [cn for cn in names if rx.match(cn)]
+
+
+async def dla_pattern_start(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str):
+    q = update.callback_query
+    context.user_data['await_dla_pat'] = uid
+    await safe_edit_text(q, context,
+        "⚡ Пришлите букву (или буквы) начала имени — отмечу роутеры вида <b>буква + цифры</b>.\n"
+        "Например <code>S</code> → S1, S2, S10 (но не s25s и не sylap-22). Регистр важен.",
+        parse_mode="HTML", reply_markup=_dla_back(f"dla_selv:{uid}", "❌ Отмена"))
+
+
+async def dla_pattern_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = context.user_data.pop('await_dla_pat', None)
+    prefix = (update.message.text or "").strip()
+    if not uid or not re.fullmatch(r"[A-Za-zА-Яа-я_-]{1,10}", prefix):
+        await update.message.reply_text("Нужны 1–10 букв. Откройте выбор роутеров ещё раз.",
+                                        reply_markup=_dla_back(f"dla_selv:{uid}" if uid else "dla_menu", "◀️ Назад"))
+        return
+    found = dla_pattern_match(prefix, sorted(load_routers(), key=_natural_key))
+    sel = context.user_data.setdefault(f"dla_sel_{uid}", list((dealer_get(uid) or {}).get("routers", [])))
+    added = [cn for cn in found if cn not in sel]
+    sel.extend(added)
+    await update.message.reply_text(
+        f"⚡ По «{escape(prefix)}» найдено {len(found)}, отмечено новых: {len(added)}"
+        + (f"\n{escape(', '.join(found))}" if found else "") + "\n\nПроверьте и нажмите «Сохранить».",
+        parse_mode="HTML", reply_markup=_dla_back(f"dla_selv:{uid}", "☑️ К выбору"))
+
+
+async def dla_save(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str):
+    d = dealers_load()
+    if uid not in d["dealers"]:
+        await dla_menu(update, context, "Дилер не найден.")
+        return
+    known = load_routers()
+    sel = [cn for cn in context.user_data.pop(f"dla_sel_{uid}", d["dealers"][uid].get("routers", [])) if cn in known]
+    moved = []
+    for other, x in d["dealers"].items():
+        if other != uid:
+            keep = [cn for cn in x.get("routers", []) if cn not in sel]
+            moved += [cn for cn in x.get("routers", []) if cn in sel]
+            x["routers"] = keep
+    d["dealers"][uid]["routers"] = sorted(set(sel), key=_natural_key)
+    dealers_save(d)
+    note = f"✅ Сохранено: {len(sel)} роутеров."
+    if moved:
+        note += f"\nПерешли от другого дилера: {escape(', '.join(moved))}"
+    await dla_dealer_view(update, context, uid, note)
+
+
+async def dla_rename_start(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str):
+    q = update.callback_query
+    _clear_awaits(context)
+    context.user_data['await_dla_ren'] = uid
+    await safe_edit_text(q, context, "✏️ Новое имя дилера:", reply_markup=_dla_back(f"dla_d:{uid}", "❌ Отмена"))
+
+
+async def dla_rename_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = context.user_data.pop('await_dla_ren', None)
+    name = (update.message.text or "").strip()
+    d = dealers_load()
+    if not uid or uid not in d["dealers"] or not name or len(name) > 30:
+        await update.message.reply_text("Не получилось: имя 1–30 символов.", reply_markup=_dla_back())
+        return
+    d["dealers"][uid]["name"] = name
+    dealers_save(d)
+    await update.message.reply_text(f"✅ Имя: {escape(name)}", parse_mode="HTML", reply_markup=_dla_back(f"dla_d:{uid}", "👤 Дилер"))
+
+
+async def dla_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: str, confirmed: bool):
+    q = update.callback_query
+    dl = dealer_get(uid)
+    if not dl:
+        await dla_menu(update, context)
+        return
+    if not confirmed:
+        await safe_edit_text(q, context,
+            f"🗑 Удалить дилера <b>{escape(dl.get('name', uid))}</b>?\nОн сразу потеряет доступ к дилерскому боту. "
+            f"Роутеры не трогаются.", parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, удалить", callback_data=f"dla_delyes:{uid}")],
+                                               [InlineKeyboardButton("◀️ Нет", callback_data=f"dla_d:{uid}")]]))
+        return
+    d = dealers_load()
+    d["dealers"].pop(uid, None)
+    dealers_save(d)
+    await dla_menu(update, context, f"🗑 Дилер {escape(dl.get('name', uid))} удалён.")
+
+
+async def dla_notify_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = dealers_load()
+    d["notify"] = not d.get("notify")
+    dealers_save(d)
+    await dla_menu(update, context)
+
+
+async def dla_start_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ok, info = await dealer_bot_start()
+    await dla_menu(update, context, f"✅ Запущен: {escape(info)}" if ok else f"🔴 Не запустился: <code>{escape(info)}</code>")
+
+
+# =====================================================================
 #  MAIN
 # =====================================================================
 async def post_init(application):
     await application.bot.set_my_commands([
         ("start", "Главное меню"),
     ])
+    if dealers_load().get("token"):
+        ok, info = await dealer_bot_start()
+        logger.info("dealer bot: %s %s", ok, info)
+
+
+async def post_shutdown(application):
+    await dealer_bot_stop()
 
 def main():
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app = Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
     load_traffic_db()
     load_client_meta()
     app.add_handler(CommandHandler("start", start))
