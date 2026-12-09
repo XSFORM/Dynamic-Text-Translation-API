@@ -8811,6 +8811,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts_d = data[len('ssh_mf_dounblock:'):].split(':', 1)
         if len(parts_d) == 2:
             await ssh_mf_do_unblock(update, context, parts_d[0], parts_d[1])
+    elif data.startswith('ssh_radio_set:'):
+        parts_r = data[len('ssh_radio_set:'):].rsplit(':', 2)
+        if len(parts_r) == 3 and parts_r[1] in ("2g", "5g") and parts_r[2] in ("0", "1"):
+            await ssh_radio_set(update, context, parts_r[0], parts_r[1], parts_r[2] == "1")
+    elif data.startswith('ssh_radio:'):
+        await ssh_radio_menu(update, context, data[len('ssh_radio:'):])
     elif data.startswith('ssh_ssid:'):
         await ssh_ssid_menu(update, context, data[len('ssh_ssid:'):])
     elif data.startswith('ssh_ssid_band:'):
@@ -12232,6 +12238,7 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         "pass5=$(nvram get wl_wpa_psk 2>/dev/null); "
         "echo \"WIFI_2G: $ssid24 | $pass24\" && "
         "echo \"WIFI_5G: $ssid5 | $pass5\" && "
+        "echo \"RADIO: $(nvram get rt_radio_x 2>/dev/null)/$(nvram get wl_radio_x 2>/dev/null)\" && "
         # Collect WiFi station MACs, then ARP clients
         "echo '---CLIENTS---' && "
         "defgw=$(ip route 2>/dev/null | grep '^default' | head -1 | awk '{print $3}'); "
@@ -12369,6 +12376,14 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     ssid, _, pwd = info.partition(' | ')
                     if ssid:
                         parts.append(f"  5GHz:   <code>{escape(ssid)}</code> 🔑 <code>{escape(pwd)}</code>")
+                elif wl.startswith("RADIO:"):
+                    r24, _, r5 = wl[6:].strip().partition('/')
+                    mark = lambda v: {"1": "✅ вкл", "0": "❌ выкл"}.get(v.strip(), "❓")
+                    context.user_data[f'status_{cn}_radio'] = (r24.strip(), r5.strip())
+                    if r24.strip() and not r5.strip():   # single-band router (Mi 4C)
+                        parts.append(f"  📡 Радио: 2.4GHz {mark(r24)}")
+                    else:
+                        parts.append(f"  📡 Радио: 2.4GHz {mark(r24)} · 5GHz {mark(r5)}")
         # DNS logging status
         dns_status = "✅ вкл" if dns_log_on else "❌ выкл"
         parts.append(f"\n📋 <b>DNS-лог:</b> {dns_status}")
@@ -12440,6 +12455,9 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     ])
     kb.append([
         InlineKeyboardButton("📶 Сменить имя сети (SSID)", callback_data=f'ssh_ssid:{cn}'),
+    ])
+    kb.append([
+        InlineKeyboardButton("📡 Вкл/Откл радиомодуль", callback_data=f'ssh_radio:{cn}'),
     ])
     if context.user_data.get(f'status_{cn}_wifi_clients') or context.user_data.get(f'status_{cn}_lan_clients'):
         kb.append([InlineKeyboardButton("🚫 Заблокировать", callback_data=f'ssh_mf_block:{cn}')])
@@ -12792,6 +12810,62 @@ async def ssh_ssid_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
           [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     return True
+
+def _radio_cmd(band: str, on: bool) -> str:
+    """Turn a Wi-Fi radio on/off for good (nvram), then apply. Refuses to write
+    if the nvram key does not exist on this firmware (RADIO_NOKEY)."""
+    key = {"2g": "rt_radio_x", "5g": "wl_radio_x"}[band]
+    apply = "radio2_restart 2>/dev/null" if band == "2g" else "radio5_restart 2>/dev/null"
+    return (f'[ -n "$(nvram get {key} 2>/dev/null)" ] || {{ echo RADIO_NOKEY; exit 0; }} ; '
+            f"nvram set {key}={1 if on else 0} && nvram commit && "
+            f'echo "RADIO_OK" && {apply}')
+
+
+async def ssh_radio_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    q = update.callback_query
+    r24, r5 = context.user_data.get(f'status_{cn}_radio', ("", ""))
+    st = lambda v: {"1": "сейчас ✅ вкл", "0": "сейчас ❌ выкл"}.get(v, "состояние неизвестно")
+    single = bool(r24) and not r5          # status read: no 5 GHz radio on this router
+    kb = [[InlineKeyboardButton("🟢 Вкл 2.4GHz", callback_data=f'ssh_radio_set:{cn}:2g:1'),
+           InlineKeyboardButton("🔴 Откл 2.4GHz", callback_data=f'ssh_radio_set:{cn}:2g:0')]]
+    if not single:
+        kb.append([InlineKeyboardButton("🟢 Вкл 5GHz ⚠️", callback_data=f'ssh_radio_set:{cn}:5g:1'),
+                   InlineKeyboardButton("🔴 Откл 5GHz ⚠️", callback_data=f'ssh_radio_set:{cn}:5g:0')])
+    kb.append([InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')])
+    line5 = "" if single else f"5GHz — {st(r5)} · ⚠️ роутер перезагрузится\n"
+    await safe_edit_text(q, context,
+        f"📡 <b>Радиомодуль на {cn}</b>\n\n"
+        f"2.4GHz — {st(r24)} · применяется без перезагрузки\n"
+        f"{line5}\n"
+        f"Выключение отключит всех на этом диапазоне. VPN и SSH не пострадают — "
+        f"они идут через WAN.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ssh_radio_set(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str, band: str, on: bool):
+    q = update.callback_query
+    label = "2.4GHz" if band == "2g" else "5GHz"
+    act = "Включаю" if on else "Выключаю"
+    await safe_edit_text(q, context, f"📡 {act} {label} на <b>{cn}</b>...", parse_mode="HTML")
+    ok, out = await asyncio.to_thread(router_ssh_exec, cn, _radio_cmd(band, on))
+    if ok and "RADIO_OK" in out:
+        context.user_data.pop(f'status_{cn}_radio', None)
+        text = f"✅ {label} на <b>{cn}</b> {'включён' if on else 'выключен'}."
+        if band == "5g":
+            text += "\n⚠️ Роутер перезагружается — статус обновится через минуту-две."
+    elif "RADIO_NOKEY" in (out or ""):
+        text = (f"⚠️ На прошивке <b>{cn}</b> нет настройки радио для {label} — ничего не менял. "
+                f"Переключите в веб-админке роутера.")
+    elif band == "5g" and not ok:
+        # radio5_restart reboots Padavan right away: the SSH session dropping
+        # after the nvram write is expected, not an error
+        text = (f"⏳ {label} на <b>{cn}</b>: роутер ушёл в перезагрузку до ответа. "
+                f"Через минуту-две нажмите «Обновить статус» и проверьте.")
+    else:
+        text = f"❌ Не получилось на <b>{cn}</b>: {escape((out or '')[:200])}"
+    kb = [[InlineKeyboardButton("🔍 Обновить статус", callback_data=f'ssh_status:{cn}')],
+          [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 # --- DNS monitoring: domain categorization ---
 _DNS_CATEGORIES = {
@@ -14399,6 +14473,9 @@ HELP_TEXT = f"""
         (⚠️ смена 5 ГГц перезагружает роутер)
       📶 Сменить имя сети (SSID) — так же; «оба»
         даёт 5 ГГц то же имя с _5G
+      📡 Вкл/Откл радиомодуль — 2.4 / 5 ГГц
+        (⚠️ 5 ГГц — перезагрузка). Состояние
+        радио видно в статусе.
       🚫 Заблокировать / ✅ Разблокировать
         устройство (MAC-фильтр Padavan,
         без перезагрузки)
