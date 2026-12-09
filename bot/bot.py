@@ -22422,12 +22422,13 @@ async def dealer_bot_start(token: str = None) -> tuple:
     try:
         dapp = Application.builder().token(token).build()
         dapp.add_handler(CommandHandler("start", dl_start))
+        dapp.add_handler(CommandHandler("help", dl_help))
         dapp.add_handler(CallbackQueryHandler(dl_button))
         dapp.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, dl_text))
         await dapp.initialize()                       # getMe: checks the token
         await dapp.start()
         await dapp.updater.start_polling(drop_pending_updates=True)
-        await dapp.bot.set_my_commands([("start", "Мои роутеры")])
+        await dapp.bot.set_my_commands([("start", "Мои роутеры"), ("help", "Справка")])
         _dealer_app = dapp
         _dealer_username = dapp.bot.username or ""
         return True, f"@{_dealer_username}"
@@ -22450,9 +22451,56 @@ async def dealer_bot_stop():
 
 
 # --- dealer bot: handlers (the ONLY ones registered there) -----------------
+DEALER_HELP_TEXT = """❓ <b>Справка</b>
+
+📋 <b>Мои роутеры</b>
+Список ваших роутеров: 🟢 в сети, 🔴 не в сети. У отключённых видно, сколько назад роутер был в сети. «Давно не был» — бот ещё не видел его в сети. Нажмите на роутер, чтобы открыть его. «🔄 Обновить» — свежий список.
+
+🔍 <b>Страница роутера</b> (только для 🟢)
+• Модель и сколько работает без перезагрузки.
+• Wi-Fi: имя сети и пароль, 📡 включено ли радио.
+• Устройства: 📶 по Wi-Fi, 🔌 по кабелю или через основной роутер клиента. Рядом — производитель. «🎲 случайный MAC» — телефон скрывает свой настоящий адрес (так делают iPhone и Android), производителя у такого адреса нет.
+• 🚫 Заблокированные устройства.
+Данные берутся в момент открытия — нажмите «🔄 Обновить», чтобы увидеть изменения.
+
+🔑 <b>Пароль Wi-Fi</b>
+8–63 символа: латиница, цифры, обычные знаки. После смены все устройства отключатся — на них нужно заново ввести новый пароль.
+
+📶 <b>Имя сети</b>
+До 32 символов латиницей, пробелы можно. Устройства отключатся и сами не найдут сеть — выберите новое имя на каждом. «Оба» — 5GHz получит то же имя с <code>_5G</code>.
+
+📡 <b>Радио вкл/откл</b>
+Включает или выключает Wi-Fi целиком на выбранном диапазоне. Выключено — к этому диапазону никто не подключится, интернет по кабелю работает.
+
+⚠️ <b>2.4GHz и 5GHz</b>
+Изменения на 2.4GHz применяются сразу. Любое изменение на 5GHz <b>перезагружает роутер</b> — интернет пропадёт на 1–2 минуты. На однодиапазонных роутерах (например Mi 4C) 5GHz нет, кнопок для него не будет.
+
+🚫 <b>Заблокировать / ✅ Разблокировать</b>
+Заблокированное устройство не сможет подключиться к этому роутеру. Разблокировать можно в любой момент.
+
+📶 <b>Спидтест</b>
+Около 13 секунд: в роутер подаётся поток данных и считается, сколько дошло — это скорость клиента через VPN. ✅ от 3 Мбит/с, ⚠️ 1–3, 🐌 меньше 1.
+Показывает и загрузку процессора роутера. Если она высокая (70% и больше), роутер был занят трафиком клиента и цифра может быть ниже реальной — повторите позже.
+⏳ <b>Повтор — не чаще раза в минуту на роутер.</b> Каждый замер прогоняет через сервер много трафика. Частые замеры подряд замедлили бы интернет всем клиентам на этом сервере и исказили бы результаты друг друга.
+
+🔁 <b>Перезагрузить</b>
+С подтверждением. Роутер вернётся через 1–2 минуты. Помогает, если интернет завис.
+
+ℹ️ Если роутер не отвечает сразу после перезагрузки или смены настроек — подождите минуту и откройте его снова.
+Все действия записываются в журнал администратора. Вопросы и проблемы, которых здесь нет, — к администратору."""
+
+
 def _dl_deny_text(uid) -> str:
     return (f"⛔ Нет доступа.\n\nВаш Telegram ID: <code>{uid}</code>\n"
             f"Отправьте его администратору, чтобы он открыл вам доступ.")
+
+
+async def dl_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not dealer_get(uid):
+        await update.message.reply_text(_dl_deny_text(uid), parse_mode="HTML")
+        return
+    await update.message.reply_text(DEALER_HELP_TEXT, parse_mode="HTML", reply_markup=_dl_back())
 
 
 async def dl_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -22488,7 +22536,8 @@ def dl_list_view(uid) -> tuple:
         kb.append(row)
     if not cns:
         lines.append("Роутеров пока нет — их назначает администратор.")
-    kb.append([InlineKeyboardButton("🔄 Обновить", callback_data="dl_list")])
+    kb.append([InlineKeyboardButton("🔄 Обновить", callback_data="dl_list"),
+               InlineKeyboardButton("❓ Справка", callback_data="dl_help")])
     return "\n".join(lines), kb
 
 
@@ -22731,6 +22780,9 @@ async def dl_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "dl_list":
         text, kb = dl_list_view(uid)
         await _dl_edit(q, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    if data == "dl_help":
+        await _dl_edit(q, DEALER_HELP_TEXT, parse_mode="HTML", reply_markup=_dl_back())
         return
     act, _, rest = data.partition(":")
     parts = rest.split(":")
