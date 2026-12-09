@@ -12367,13 +12367,13 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             for wl in wifi_lines:
                 wl = wl.strip()
                 if wl.startswith("WIFI_2G:"):
-                    info = wl[8:].strip()
-                    ssid, _, pwd = info.partition(' | ')
+                    ssid, _, pwd = wl[8:].partition(' | ')
+                    ssid, pwd = ssid.strip(), pwd.strip()
                     if ssid:
                         parts.append(f"  2.4GHz: <code>{escape(ssid)}</code> 🔑 <code>{escape(pwd)}</code>")
                 elif wl.startswith("WIFI_5G:"):
-                    info = wl[8:].strip()
-                    ssid, _, pwd = info.partition(' | ')
+                    ssid, _, pwd = wl[8:].partition(' | ')
+                    ssid, pwd = ssid.strip(), pwd.strip()
                     if ssid:
                         parts.append(f"  5GHz:   <code>{escape(ssid)}</code> 🔑 <code>{escape(pwd)}</code>")
                 elif wl.startswith("RADIO:"):
@@ -12643,6 +12643,8 @@ async def ssh_wifipass_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         [InlineKeyboardButton("📶 Оба диапазона (⚠️ перезагрузка!)", callback_data=f'ssh_wifipass_band:{cn}:both')],
         [InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')],
     ]
+    if _single_band(context, cn):   # Mi 4C etc.: no 5 GHz radio
+        kb = [kb[0], kb[-1]]
     await safe_edit_text(q, context,
         f"🔑 <b>Сменить пароль WiFi на {cn}</b>\n\n"
         "Выберите диапазон:\n"
@@ -12754,6 +12756,8 @@ async def ssh_ssid_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: 
         [InlineKeyboardButton("📶 Оба диапазона (⚠️ перезагрузка!)", callback_data=f'ssh_ssid_band:{cn}:both')],
         [InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')],
     ]
+    if _single_band(context, cn):   # Mi 4C etc.: no 5 GHz radio
+        kb = [kb[0], kb[-1]]
     await safe_edit_text(q, context,
         f"📶 <b>Сменить имя сети (SSID) на {cn}</b>\n\n"
         "Выберите диапазон:\n"
@@ -12810,6 +12814,12 @@ async def ssh_ssid_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
           [InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     return True
+
+def _single_band(context, cn: str) -> bool:
+    """Known from the last status read: 2.4 GHz radio key present, 5 GHz absent."""
+    r24, r5 = context.user_data.get(f'status_{cn}_radio', ("", ""))
+    return bool(r24) and not r5
+
 
 def _radio_cmd(band: str, on: bool) -> str:
     """Turn a Wi-Fi radio on/off for good (nvram), then apply. Refuses to write
