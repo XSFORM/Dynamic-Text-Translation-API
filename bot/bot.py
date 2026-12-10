@@ -3998,22 +3998,34 @@ def build_traffic_report():
     max_name = max(len(n) for n in traffic_usage.keys())
     max_name = max(max_name, 6)
     lines = ["<b>Использование трафика:</b>", "<pre>"]
+    # who is on each front right now: IP group name, else the ISP, else the pool tag
+    pool = load_ip_pool()
+    ip_isp = {e["ip"]: e.get("isp", "all") for e in pool}
+    try:
+        g_names = group_ips()
+    except Exception:
+        g_names = {}
+    try:
+        isp_now = {_get_current_isp_ip(i): i for i in ISP_LIST}
+    except Exception:
+        isp_now = {}
     for fip in group_order:
         clients = sorted(groups[fip], key=lambda x: x[1], reverse=True)
         group_total = sum(b for _, b in clients)
         # server header
         srv_label = gost.get(fip, {}).get('label', '')
-        # get ISP tag from ip pool
-        pool = load_ip_pool()
-        ip_isp = {e["ip"]: e.get("isp", "all") for e in pool}
-        isp_tag = ip_isp.get(fip, "all")
-        isp_icon = {"agts": "🏢", "telekom": "📡"}.get(isp_tag, "🌐")
-        if srv_label:
-            header = f"── {isp_icon} {fip} ({srv_label}) ──"
-        elif fip == "unknown":
-            header = "── оффлайн / без фронта ──"
+        if fip in g_names:
+            role = f"👥 {g_names[fip]} · "
         else:
-            header = f"── {fip} ──"
+            isp_tag = isp_now.get(fip) or ip_isp.get(fip, "all")
+            role = {"agts": "🏢 ", "telekom": "📡 "}.get(isp_tag, "🌐 ")
+        if fip == "unknown":
+            header = "── оффлайн / без фронта ──"
+        elif srv_label:
+            header = f"── {role}{fip} ({srv_label}) ──"
+        else:
+            header = f"── {role}{fip} ──"
+        header = escape(header)
         lines.append(header)
         for name, total in clients:
             pct = (total / grand_total * 100) if grand_total > 0 else 0
