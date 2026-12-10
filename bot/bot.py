@@ -4420,7 +4420,22 @@ def rr_read_history(lines: int = 20) -> str:
     if not raw:
         return "(no history yet)"
     all_lines = raw.splitlines()
-    return "\n".join(all_lines[-lines:])
+    return "\n".join(_history_local_time(l) for l in all_lines[-lines:])
+
+
+_HIST_TS_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC\]")
+
+
+def _history_local_time(line: str) -> str:
+    """The file keeps UTC; show Ashgabat time (same clock as the notifications)."""
+    m = _HIST_TS_RE.match(line)
+    if not m:
+        return line
+    try:
+        utc = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return line
+    return f"[{utc.astimezone(TM_TZ).strftime('%Y-%m-%d %H:%M:%S')}]" + line[m.end():]
 
 # =====================================================================
 #  REMOTE REFRESH — Handlers (InlineKeyboard callbacks)
