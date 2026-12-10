@@ -9701,12 +9701,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_swap_menu(update, context)
     elif data.startswith('aws_sw:'):
         await aws_swap_confirm(update, context, data[len('aws_sw:'):])
-    elif data.startswith('aws_swyes:'):
-        asyncio.create_task(aws_swap_run(update, context, data[len('aws_swyes:'):]))
-    elif data.startswith('aws_swyesb:'):
-        asyncio.create_task(aws_swap_run(update, context, data[len('aws_swyesb:'):], blocked=True))
-    elif data.startswith('aip_pgsw:'):
-        asyncio.create_task(aws_swap_run(update, context, data[len('aip_pgsw:'):], blocked=True, back_cb="aip_pgl"))
+    elif data.startswith(('aws_sw_b:', 'aws_sw_s:', 'aws_sw_m:', 'aip_pgw_b:', 'aip_pgw_s:', 'aip_pgw_m:')):
+        head, _, ip_s = data.partition(':')
+        kind = {"b": "blocked", "s": "shaping", "m": "manual"}[head[-1]]
+        back = "aip_pgl" if head.startswith("aip_") else "aws_menu"
+        asyncio.create_task(aws_swap_run(update, context, ip_s, reason=kind, back_cb=back))
     elif data == 'aws_log':
         await aws_log_view(update, context)
     elif data == 'aws_bl':
@@ -15088,8 +15087,9 @@ HELP_TEXT = f"""
   • 📡 Пинг — все IP разом, той же проверкой, что
     у Авто IP: 🟢 работает · 🔴 заблокирован TM ·
     ⚫ сервер недоступен. IP — кнопка: перепроверить
-    один; 🔴 на AWS — заменить (старый в чёрный
-    список); ⚫ — диагноз AWS. «Перепроверить
+    один; на AWS — заменить: 🔴 блок / 🐌 шейпинг
+    (старый IP в свой раздел чёрного списка) /
+    🔁 просто; ⚫ — диагноз AWS. «Перепроверить
     красные» — только 🔴/⚫.
   • Включить / Выключить мониторинг
   💡 Состояние сохраняется — после перезагрузки
@@ -15261,9 +15261,9 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   «Авто IP» и GOST. Сервер в работе
   (провайдер / группа) удалить нельзя.
 🔁 Заменить IP сервера — вручную, с ходом
-  замены в сообщении. Два варианта: «IP
-  заблокирован» (старый — в чёрный список)
-  или «просто заменить».
+  замены в сообщении. Три варианта: блок /
+  шейпинг (старый IP — в свой раздел чёрного
+  списка) / просто заменить.
 📜 Журнал замен — последние замены.
 🟢/🔴 Состояние аккаунтов — фоновая проверка
   раз в 15 мин: «🔴 аккаунт недоступен» после
@@ -16847,28 +16847,40 @@ async def aws_swap_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         return
     await safe_edit_text(q, context,
         f"🔁 Заменить IP <code>{e['ip']}</code> ({escape(e.get('label', ''))})?\n\n"
-        f"Старый IP будет освобождён в AWS. Если он заблокирован TM — выберите первый вариант, "
-        f"он попадёт в чёрный список и AWS не выдаст его снова. Если IP сейчас у кого-то в работе — "
+        f"Старый IP будет освобождён в AWS. Блок или шейпинг — старый IP попадёт в свой раздел "
+        f"чёрного списка, и AWS не выдаст его снова. Если IP сейчас у кого-то в работе — "
         f"роутеры перейдут на новый вместе с ним.",
         parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔴 Заменить — IP заблокирован (в чёрный список)",
-                                  callback_data=f"aws_swyesb:{e['ip']}")],
-            [InlineKeyboardButton("🔁 Просто заменить (без чёрного списка)", callback_data=f"aws_swyes:{e['ip']}")],
-            [InlineKeyboardButton("◀️ Нет", callback_data="aws_swap")]]))
+        reply_markup=InlineKeyboardMarkup(aws_swap_buttons(e["ip"], "aws_sw_")
+                                          + [[InlineKeyboardButton("◀️ Нет", callback_data="aws_swap")]]))
+
+
+AWS_SWAP_KINDS = {
+    "blocked": "🔴 блок → в «Блокнутые»",
+    "shaping": "🐌 шейпинг → в «Шейпинг»",
+    "manual": "без чёрного списка",
+}
+
+
+def aws_swap_buttons(ip: str, prefix: str) -> list:
+    """Three ways to replace one IP: callback = f"{prefix}{kind}:{ip}"."""
+    return [[InlineKeyboardButton("🔴 Заменить — блок (в чёрный список)", callback_data=f"{prefix}b:{ip}")],
+            [InlineKeyboardButton("🐌 Заменить — шейпинг (в список шейпинга)", callback_data=f"{prefix}s:{ip}")],
+            [InlineKeyboardButton("🔁 Просто заменить", callback_data=f"{prefix}m:{ip}")]]
 
 
 async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str,
-                       blocked: bool = False, back_cb: str = "aws_menu"):
+                       reason: str = "manual", back_cb: str = "aws_menu"):
     q = update.callback_query
-    log = [f"🔁 Замена {ip}" + (" (заблокирован → в чёрный список)" if blocked else "") + "..."]
+    reason = reason if reason in AWS_SWAP_KINDS else "manual"
+    log = [f"🔁 Замена {ip} ({AWS_SWAP_KINDS[reason]})..."]
 
     async def progress(line):
         log.append(line)
         await safe_edit_text(q, context, "\n".join(log[-14:]))
 
     await safe_edit_text(q, context, log[0])
-    res = await aws_swap_ip(ip, "blocked" if blocked else "manual", progress, force=True)
+    res = await aws_swap_ip(ip, reason, progress, force=True)
     pc = context.user_data.get("aip_ping", {})
     pc.pop(ip, None)                       # old address is gone from the pool
     await safe_edit_text(q, context, aws_result_text(res), parse_mode="HTML",
@@ -19265,15 +19277,16 @@ async def aip_ping_card(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: 
     lines = [f"{PING_ICON[st_]} <code>{ip}</code> ({escape(e.get('label', ''))})",
              f"Состояние: <b>{PING_TEXT[st_]}</b>",
              "В работе: " + escape(", ".join(who)) if who else "Сейчас свободен (запасной)."]
-    kb = [[InlineKeyboardButton("📡 Перепроверить", callback_data=f"aip_pg1:{ip}")]]
-    if st_ == "blocked":
-        if e.get("aws"):
-            lines.append("\n🔁 Замена поставит новый IP на этот же сервер, старый уйдёт в чёрный список.")
-            kb.insert(0, [InlineKeyboardButton("🔁 Заменить IP (в чёрный список)", callback_data=f"aip_pgsw:{ip}")])
-        else:
-            lines.append("\nСервер не на AWS — замените вручную: «🔄 Заменить IP» в меню Авто IP.")
-    elif st_ == "front_down":
-        lines.append("\nЗамена IP тут не поможет — проблема с самим сервером.")
+    kb = []
+    if e.get("aws"):
+        lines.append("\n🔁 Замена поставит новый IP на этот же сервер. Блок или шейпинг — старый IP "
+                     "уйдёт в свой раздел чёрного списка.")
+        kb += aws_swap_buttons(ip, "aip_pgw_")
+    elif st_ == "blocked":
+        lines.append("\nСервер не на AWS — замените вручную: «🔄 Заменить IP» в меню Авто IP.")
+    kb.append([InlineKeyboardButton("📡 Перепроверить", callback_data=f"aip_pg1:{ip}")])
+    if st_ == "front_down":
+        lines.append("\n⚠️ Сервер не отвечает — замена IP, скорее всего, не поможет: проблема с самим сервером.")
         diag = await aws_diag_suffix(ip) if e.get("aws") else ""
         if diag:
             lines.append(diag.strip())
