@@ -9636,6 +9636,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_reorder_menu(update, context)
     elif data == 'aip_ping':
         await auto_ip_ping_all(update, context)
+    elif data == 'aip_pg_red':
+        await auto_ip_ping_all(update, context, only_bad=True)
+    elif data == 'aip_pgl':
+        await q.answer()
+        text_p, kb_p = _aip_ping_view(context)
+        await safe_edit_text(q, context, text_p, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_p))
+    elif data.startswith('aip_pgc:'):
+        await aip_ping_card(update, context, data[len('aip_pgc:'):])
+    elif data.startswith('aip_pg1:'):
+        await aip_ping_card(update, context, data[len('aip_pg1:'):], recheck=True)
     elif data == 'aip_compare':
         await auto_ip_compare(update, context)
     # --- AWS Lightsail ---
@@ -9693,6 +9703,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_swap_confirm(update, context, data[len('aws_sw:'):])
     elif data.startswith('aws_swyes:'):
         asyncio.create_task(aws_swap_run(update, context, data[len('aws_swyes:'):]))
+    elif data.startswith('aws_swyesb:'):
+        asyncio.create_task(aws_swap_run(update, context, data[len('aws_swyesb:'):], blocked=True))
+    elif data.startswith('aip_pgsw:'):
+        asyncio.create_task(aws_swap_run(update, context, data[len('aip_pgsw:'):], blocked=True, back_cb="aip_pgl"))
     elif data == 'aws_log':
         await aws_log_view(update, context)
     elif data == 'aws_bl':
@@ -15071,7 +15085,12 @@ HELP_TEXT = f"""
   • Добавить / Удалить IP из пула
   • 🔄 Заменить IP — сменить IP сохраняя логин/пароль
   • ↕️ Порядок — менять очерёдность IP в пуле
-  • 📡 Пинг — проверить доступность всех IP
+  • 📡 Пинг — все IP разом, той же проверкой, что
+    у Авто IP: 🟢 работает · 🔴 заблокирован TM ·
+    ⚫ сервер недоступен. IP — кнопка: перепроверить
+    один; 🔴 на AWS — заменить (старый в чёрный
+    список); ⚫ — диагноз AWS. «Перепроверить
+    красные» — только 🔴/⚫.
   • Включить / Выключить мониторинг
   💡 Состояние сохраняется — после перезагрузки
      бота/сервера остаётся вкл/выкл
@@ -15242,8 +15261,9 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   «Авто IP» и GOST. Сервер в работе
   (провайдер / группа) удалить нельзя.
 🔁 Заменить IP сервера — вручную, с ходом
-  замены в сообщении. Старый IP в чёрный
-  список не попадает.
+  замены в сообщении. Два варианта: «IP
+  заблокирован» (старый — в чёрный список)
+  или «просто заменить».
 📜 Журнал замен — последние замены.
 🟢/🔴 Состояние аккаунтов — фоновая проверка
   раз в 15 мин: «🔴 аккаунт недоступен» после
@@ -16602,7 +16622,7 @@ def _pool_set_static_name(ip: str, name):
     save_ip_pool(pool)
 
 
-async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
+async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = False) -> dict:
     """Give the instance behind pool IP `old_ip` a working new static IP.
 
     reason: "blocked" | "shaping" | "manual". Automatic reasons run only when
@@ -16631,7 +16651,7 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None) -> dict:
         res.update(skipped=True, error="IP не привязан к AWS")
         return res
     res["label"] = entry.get("label", "")
-    if reason != "manual" and not aws_settings().get("autoswap"):
+    if reason != "manual" and not force and not aws_settings().get("autoswap"):
         res.update(skipped=True, error="автозамена AWS выключена")
         return res
     link = dict(entry["aws"])
@@ -16827,26 +16847,32 @@ async def aws_swap_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         return
     await safe_edit_text(q, context,
         f"🔁 Заменить IP <code>{e['ip']}</code> ({escape(e.get('label', ''))})?\n\n"
-        f"Старый IP будет освобождён в AWS (в чёрный список не попадёт). Если он сейчас у кого-то "
-        f"в работе — роутеры перейдут на новый вместе с ним.",
+        f"Старый IP будет освобождён в AWS. Если он заблокирован TM — выберите первый вариант, "
+        f"он попадёт в чёрный список и AWS не выдаст его снова. Если IP сейчас у кого-то в работе — "
+        f"роутеры перейдут на новый вместе с ним.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Да, заменить", callback_data=f"aws_swyes:{e['ip']}")],
+            [InlineKeyboardButton("🔴 Заменить — IP заблокирован (в чёрный список)",
+                                  callback_data=f"aws_swyesb:{e['ip']}")],
+            [InlineKeyboardButton("🔁 Просто заменить (без чёрного списка)", callback_data=f"aws_swyes:{e['ip']}")],
             [InlineKeyboardButton("◀️ Нет", callback_data="aws_swap")]]))
 
 
-async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str,
+                       blocked: bool = False, back_cb: str = "aws_menu"):
     q = update.callback_query
-    log = [f"🔁 Замена {ip}..."]
+    log = [f"🔁 Замена {ip}" + (" (заблокирован → в чёрный список)" if blocked else "") + "..."]
 
     async def progress(line):
         log.append(line)
         await safe_edit_text(q, context, "\n".join(log[-14:]))
 
     await safe_edit_text(q, context, log[0])
-    res = await aws_swap_ip(ip, "manual", progress)
+    res = await aws_swap_ip(ip, "blocked" if blocked else "manual", progress, force=True)
+    pc = context.user_data.get("aip_ping", {})
+    pc.pop(ip, None)                       # old address is gone from the pool
     await safe_edit_text(q, context, aws_result_text(res), parse_mode="HTML",
-                         reply_markup=_aws_back_kb())
+                         reply_markup=_aws_back_kb(back_cb, "◀️ Пинг" if back_cb == "aip_pgl" else "◀️ AWS"))
 
 
 async def aws_rootpw_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -19155,31 +19181,105 @@ async def auto_ip_tag_set(update: Update, context: ContextTypes.DEFAULT_TYPE, id
             [[InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')]]))
 
 
-async def auto_ip_ping_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Ping all IPs in the pool once and show results."""
+PING_ICON = {"ok": "🟢", "blocked": "🔴", "front_down": "⚫"}
+PING_TEXT = {"ok": "работает", "blocked": "заблокирован TM",
+             "front_down": "сервер недоступен (нет SSH или интернета)"}
+PING_PARALLEL = 8
+
+
+async def _ping_one(entry: dict) -> str:
+    """Same check Auto IP uses before switching: 5 packets to TM + control ping."""
+    try:
+        status, _ = await asyncio.wait_for(asyncio.to_thread(
+            check_front_status, entry["ip"], entry.get("ssh_user", "root"), entry.get("ssh_pass", "")), timeout=60)
+        return status if status in PING_ICON else "front_down"
+    except Exception:
+        return "front_down"
+
+
+async def _ping_many(entries: list) -> dict:
+    sem = asyncio.Semaphore(PING_PARALLEL)
+
+    async def one(e):
+        async with sem:
+            return e["ip"], await _ping_one(e)
+    return dict(await asyncio.gather(*(one(e) for e in entries)))
+
+
+def _aip_ping_view(context) -> tuple:
+    cache = context.user_data.get("aip_ping", {})
+    pool = load_ip_pool()
+    counts = {k: 0 for k in PING_ICON}
+    kb = []
+    for e in pool:
+        st_ = cache.get(e["ip"])
+        if st_:
+            counts[st_] += 1
+        icon = PING_ICON.get(st_, "⚪")
+        cloud = "☁️" if e.get("aws") else ""
+        kb.append([InlineKeyboardButton(f"{icon} {e['ip']} ({e.get('label', '')}){cloud}",
+                                        callback_data=f"aip_pgc:{e['ip']}")])
+    bad = sum(1 for e in pool if cache.get(e["ip"]) in ("blocked", "front_down"))
+    if bad:
+        kb.append([InlineKeyboardButton(f"🔁 Перепроверить красные ({bad})", callback_data="aip_pg_red")])
+    kb.append([InlineKeyboardButton("📡 Пинг всех заново", callback_data="aip_ping"),
+               InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
+    text = (f"📡 <b>Пинг IP пула</b>\n"
+            f"🟢 {counts['ok']} · 🔴 {counts['blocked']} · ⚫ {counts['front_down']}\n\n"
+            f"🟢 работает · 🔴 заблокирован TM · ⚫ сервер недоступен\n"
+            f"Нажмите на IP — перепроверить, заменить или узнать причину.")
+    return text, kb
+
+
+async def auto_ip_ping_all(update: Update, context: ContextTypes.DEFAULT_TYPE, only_bad: bool = False):
+    """Ping the pool (all at once) with the same check Auto IP uses; results as buttons."""
     q = update.callback_query
     await q.answer()
     pool = load_ip_pool()
     if not pool:
         await safe_edit_text(q, context, "Пул пуст.")
         return
-    await safe_edit_text(q, context, "📡 Пингую все IP...", parse_mode="HTML")
-    results = []
-    for entry in pool:
-        ip = entry["ip"]
-        label = entry.get("label", "")
-        try:
-            ok = await asyncio.to_thread(
-                ping_via_ssh, ip, entry["ssh_user"], entry["ssh_pass"], AUTO_IP_TM_CHECK
-            )
-            icon = "🟢" if ok else "🔴"
-        except Exception:
-            icon = "🔴"
-        name = f" ({label})" if label else ""
-        results.append(f"{icon} {ip}{name}")
-    text = "📡 <b>Пинг IP пула:</b>\n\n" + "\n".join(results)
-    kb = [[InlineKeyboardButton("◀️ Назад", callback_data='aip_menu')]]
-    await q.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    cache = context.user_data.setdefault("aip_ping", {})
+    entries = [e for e in pool if not only_bad or cache.get(e["ip"]) in ("blocked", "front_down")]
+    await safe_edit_text(q, context, f"📡 Проверяю {len(entries)} IP (~15 с)...")
+    cache.update(await _ping_many(entries))
+    text, kb = _aip_ping_view(context)
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aip_ping_card(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str, recheck: bool = False):
+    q = update.callback_query
+    await q.answer()
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e:
+        text, kb = _aip_ping_view(context)
+        await safe_edit_text(q, context, "Этого IP уже нет в пуле.\n\n" + text, parse_mode="HTML",
+                             reply_markup=InlineKeyboardMarkup(kb))
+        return
+    cache = context.user_data.setdefault("aip_ping", {})
+    if recheck or ip not in cache:
+        await safe_edit_text(q, context, f"📡 Проверяю {ip}...")
+        cache[ip] = await _ping_one(e)
+    st_ = cache[ip]
+    who = ip_in_use(ip)
+    lines = [f"{PING_ICON[st_]} <code>{ip}</code> ({escape(e.get('label', ''))})",
+             f"Состояние: <b>{PING_TEXT[st_]}</b>",
+             "В работе: " + escape(", ".join(who)) if who else "Сейчас свободен (запасной)."]
+    kb = [[InlineKeyboardButton("📡 Перепроверить", callback_data=f"aip_pg1:{ip}")]]
+    if st_ == "blocked":
+        if e.get("aws"):
+            lines.append("\n🔁 Замена поставит новый IP на этот же сервер, старый уйдёт в чёрный список.")
+            kb.insert(0, [InlineKeyboardButton("🔁 Заменить IP (в чёрный список)", callback_data=f"aip_pgsw:{ip}")])
+        else:
+            lines.append("\nСервер не на AWS — замените вручную: «🔄 Заменить IP» в меню Авто IP.")
+    elif st_ == "front_down":
+        lines.append("\nЗамена IP тут не поможет — проблема с самим сервером.")
+        diag = await aws_diag_suffix(ip) if e.get("aws") else ""
+        if diag:
+            lines.append(diag.strip())
+    kb.append([InlineKeyboardButton("◀️ К пингу", callback_data="aip_pgl")])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
 
 async def auto_ip_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str = "ovpn"):
     global auto_ip_enabled, auto_ip_state
