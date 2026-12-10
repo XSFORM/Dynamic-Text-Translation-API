@@ -361,6 +361,29 @@ def atomic_write(path: str, content: str, mode: int = None) -> None:
             pass
         raise
 
+async def admin_notify(bot, chat_id, text, **kwargs):
+    """send_message for alerts that must not get lost. On failure: log, wait,
+    try again; if it still fails and the text has markup, send it as plain
+    text (a markup slip can't eat an alert). Never raises; returns the
+    Message or None."""
+    for attempt in (1, 2):
+        try:
+            return await bot.send_message(chat_id, text, **kwargs)
+        except Exception as e:
+            logger.warning("admin_notify attempt %d failed: %s", attempt, e)
+            await asyncio.sleep(3 if attempt == 1 else 0)
+    if kwargs.get("parse_mode"):
+        import html as _html
+        plain = _html.unescape(re.sub(r"<[^>]+>", "", text))
+        kw = {k: v for k, v in kwargs.items() if k != "parse_mode"}
+        try:
+            return await bot.send_message(chat_id, plain, **kw)
+        except Exception as e:
+            logger.warning("admin_notify plain fallback failed: %s", e)
+    logger.error("ALERT NOT DELIVERED: %s", re.sub(r"<[^>]+>", "", text)[:300])
+    return None
+
+
 
 # =====================================================================
 #  ROUTER ID MAP — anonymous hex IDs ↔ CN names
@@ -15677,7 +15700,7 @@ async def _auto_ip_check_groups(app, pool: list):
             reason_text = "🚫 TM заблокировал" if reason == "blocked" else "⚠️ Хостинг недоступен"
             diag = await aws_diag_suffix(cur) if reason == "hosting" else ""
             try:
-                await app.bot.send_message(ADMIN_ID,
+                await admin_notify(app.bot, ADMIN_ID,
                     f"🔄 <b>Авто-замена IP (группа {escape(name)})</b>\n\n"
                     f"{reason_text}: <code>{cur}</code>{diag}\n"
                     f"✅ Новый IP: <code>{new_ip}</code> ({escape(label)})\n"
@@ -15692,7 +15715,7 @@ async def _auto_ip_check_groups(app, pool: list):
             if reason == "blocked":
                 aws_swap_bg(cur, "blocked")   # no spare: a new IP on the same server is the way out
             try:
-                await app.bot.send_message(ADMIN_ID,
+                await admin_notify(app.bot, ADMIN_ID,
                     f"🚨 <b>Группа {escape(name)}: IP {cur} заблокирован, а замены нет!</b>\n"
                     f"Добавьте IP в пул с тегом «👥 Для групп».",
                     parse_mode="HTML")
@@ -15775,11 +15798,11 @@ async def auto_ip_monitor(app):
                                        if label_entry.get("isp", "all") == "all" else "")
                         diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                         try:
-                            await app.bot.send_message(
+                            await admin_notify(app.bot, 
                                 ADMIN_ID,
                                 f"🔄 <b>Авто-замена IP ({isp_name})</b>\n\n"
                                 f"{reason_text}: <code>{old_ip}</code>{diag}\n"
-                                f"✅ Новый IP: <code>{new_ip}</code> ({label}){shared_note}\n"
+                                f"✅ Новый IP: <code>{new_ip}</code> ({escape(str(label))}){shared_note}\n"
                                 f"<i>Общий IP не изменён.</i>",
                                 parse_mode="HTML"
                             )
@@ -15793,7 +15816,7 @@ async def auto_ip_monitor(app):
                         if switch_reason == "blocked":
                             aws_swap_bg(current_ip, "blocked")
                         try:
-                            await app.bot.send_message(
+                            await admin_notify(app.bot, 
                                 ADMIN_ID,
                                 f"🚨 <b>ВСЕ IP {ISP_NAMES.get(isp, isp).upper()} НЕДОСТУПНЫ!</b>\n"
                                 f"Ни один запасной IP не прошёл проверку.",
@@ -15835,11 +15858,11 @@ async def auto_ip_monitor(app):
                     reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
                     diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                     try:
-                        await app.bot.send_message(
+                        await admin_notify(app.bot, 
                             ADMIN_ID,
                             f"🔄 <b>Авто-замена IP</b>\n\n"
                             f"{reason_text}: <code>{old_ip}</code>{diag}\n"
-                            f"✅ Новый IP: <code>{new_ip}</code> ({label})\n"
+                            f"✅ Новый IP: <code>{new_ip}</code> ({escape(str(label))})\n"
                             f"Обновлено: {', '.join(changed)}\n"
                             f"Роутеры подхватят через RR.",
                             parse_mode="HTML"
@@ -15853,7 +15876,7 @@ async def auto_ip_monitor(app):
                     if switch_reason == "blocked":
                         aws_swap_bg(current_ip, "blocked")
                     try:
-                        await app.bot.send_message(
+                        await admin_notify(app.bot, 
                             ADMIN_ID,
                             "🚨 <b>ВСЕ IP ИЗ ПУЛА НЕДОСТУПНЫ!</b>\n"
                             "Ни один запасной IP не прошёл проверку.",
@@ -16749,7 +16772,7 @@ async def aws_static_sweeper(app):
                         released.append(f"{acc.get('note', acc['id'])}: {s['ip']}")
         if released:
             try:
-                await app.bot.send_message(ADMIN_ID, "🧹 AWS: освобождены висящие IP бота:\n" +
+                await admin_notify(app.bot, ADMIN_ID, "🧹 AWS: освобождены висящие IP бота:\n" +
                                            "\n".join(released))
             except Exception:
                 pass
@@ -17068,13 +17091,17 @@ async def _aws_swap_and_notify(ip: str, reason: str, key: tuple):
     if res["skipped"]:
         return
     text = aws_result_text(res)
+    if res["ok"]:
+        who = ip_in_use(res["new_ip"])
+        text += ("\nСейчас на нём: " + escape(", ".join(who)) if who
+                 else "\nСейчас свободен — стал запасным.")
     if not res["ok"]:
         aws_fail_until[key] = time.time() + AWS_FAIL_COOLDOWN_S
         text += ("\n\nАвтозамена этого сервера приостановлена на 3 ч. "
                  "Заменить вручную: ☁️ AWS → 🔁 Заменить IP сервера.")
     if _aws_app is not None:
         try:
-            await _aws_app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+            await admin_notify(_aws_app.bot, ADMIN_ID, text, parse_mode="HTML")
         except Exception:
             pass
 
@@ -17207,7 +17234,7 @@ async def aws_account_watch(app):
                     else:
                         text = f"🟢 <b>Аккаунт AWS {name} снова работает</b> ({escape(info)})"
                     try:
-                        await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+                        await admin_notify(app.bot, ADMIN_ID, text, parse_mode="HTML")
                     except Exception:
                         pass
         except Exception as e:
@@ -18849,7 +18876,7 @@ async def _shp_pass(app, st: dict):
             kb.append([InlineKeyboardButton("🔄 Авто IP", callback_data="aip_menu")])
         kb.append([InlineKeyboardButton("🐌 Шейпинг", callback_data="shp_menu")])
         try:
-            await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML",
+            await admin_notify(app.bot, ADMIN_ID, text, parse_mode="HTML",
                                        reply_markup=InlineKeyboardMarkup(kb))
         except Exception:
             pass
