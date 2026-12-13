@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.8"
+BOT_VERSION = "HYBRID OVPN+RR v2.9"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7309,6 +7309,8 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "aws_blacklist.json": AWS_BL_FILE,
         "aws_settings.json": AWS_SETTINGS_FILE,
         "dealers.json": DEALERS_FILE,
+        "aeza_accounts.json": AEZA_ACCOUNTS_FILE,
+        "aeza_settings.json": AEZA_SETTINGS_FILE,
     }
 
     tmp_path = None
@@ -7669,7 +7671,7 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
             if entry["ip"] in g_ips:
                 isp_markers.append(f"👥 {escape(g_ips[entry['ip']])}")
             marker = " " + "".join(isp_markers) if isp_markers else ""
-            cloud = " ☁️" if entry.get("aws") else ""
+            cloud = " ☁️" if (entry.get("aws") or entry.get("aeza")) else ""
             line = f"{i}. <code>{entry['ip']}</code> ({label}){cloud}{marker}"
             groups.setdefault(isp_tag, []).append(line)
         if groups.get("agts"):
@@ -7693,7 +7695,7 @@ def _auto_ip_pool_lines(pool: list, current_ip: str, isp_mode: bool) -> list:
             isp_tag = entry.get("isp", "all")
             isp_label = ISP_NAMES.get(isp_tag, isp_tag)
             label = entry.get("label", "")
-            cloud = " ☁️" if entry.get("aws") else ""
+            cloud = " ☁️" if (entry.get("aws") or entry.get("aeza")) else ""
             lines.append(f"{i}. <code>{entry['ip']}</code> ({label}){cloud} [{isp_label}]{marker}")
     return lines
 
@@ -8070,6 +8072,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
     # AWS accounts
     if context.user_data.get('await_aws_add'):
         await aws_add_receive(update, context); return
+    if context.user_data.get('await_aeza'):
+        await aeza_receive(update, context); return
     if context.user_data.get('await_aws_regions'):
         await aws_account_regions_receive(update, context); return
     if context.user_data.get('await_aws_rootpw'):
@@ -9668,6 +9672,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await host_menu(update, context, f"{name} — ещё в разработке.")
     elif data == 'aws_menu':
         await aws_menu(update, context)
+    # --- Aeza ---
+    elif data == 'aeza_menu':
+        await aeza_menu(update, context)
+    elif data == 'aeza_auto':
+        await aeza_toggle_autoswap(update, context)
+    elif data.startswith('aeza_set:'):
+        await aeza_set_start(update, context, data.split(':', 1)[1])
+    elif data == 'aeza_add':
+        await aeza_add_start(update, context)
+    elif data == 'aeza_accs':
+        await aeza_accounts_menu(update, context)
+    elif data.startswith('aeza_acc:'):
+        await aeza_account_view(update, context, data.split(':', 1)[1])
+    elif data.startswith('aeza_acc_check:'):
+        await aeza_account_check(update, context, data.split(':', 1)[1])
+    elif data.startswith('aeza_acc_rekey:'):
+        await aeza_add_start(update, context, data.split(':', 1)[1])
+    elif data.startswith('aeza_acc_del:'):
+        await aeza_account_delete(update, context, data.split(':', 1)[1], False)
+    elif data.startswith('aeza_acc_delyes:'):
+        await aeza_account_delete(update, context, data.split(':', 1)[1], True)
+    elif data == 'aeza_sync':
+        await aeza_sync_handler(update, context)
+    elif data == 'aeza_swap':
+        await aeza_swap_menu(update, context)
+    elif data.startswith('aeza_sw:'):
+        await aeza_swap_confirm(update, context, data.split(':', 1)[1])
+    elif data == 'aeza_log':
+        await swap_log_view(update, context, "aeza")
     elif data == 'aws_install':
         await aws_install(update, context)
     elif data == 'aws_add':
@@ -9718,10 +9751,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await aws_swap_menu(update, context)
     elif data.startswith('aws_sw:'):
         await aws_swap_confirm(update, context, data[len('aws_sw:'):])
-    elif data.startswith(('aws_sw_b:', 'aws_sw_s:', 'aws_sw_m:', 'aip_pgw_b:', 'aip_pgw_s:', 'aip_pgw_m:')):
+    elif data.startswith(('aws_sw_b:', 'aws_sw_s:', 'aws_sw_m:', 'aip_pgw_b:', 'aip_pgw_s:', 'aip_pgw_m:',
+                          'aeza_sw_b:', 'aeza_sw_s:', 'aeza_sw_m:')):
         head, _, ip_s = data.partition(':')
         kind = {"b": "blocked", "s": "shaping", "m": "manual"}[head[-1]]
-        back = "aip_pgl" if head.startswith("aip_") else "aws_menu"
+        back = ("aip_pgl" if head.startswith("aip_") else
+                "aeza_menu" if head.startswith("aeza_") else "aws_menu")
         asyncio.create_task(aws_swap_run(update, context, ip_s, reason=kind, back_cb=back))
     elif data == 'aws_log':
         await aws_log_view(update, context)
@@ -13762,13 +13797,16 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "aws_blacklist.json": AWS_BL_FILE,
                 "aws_settings.json": AWS_SETTINGS_FILE,
                 "dealers.json": DEALERS_FILE,
+                "aeza_accounts.json": AEZA_ACCOUNTS_FILE,
+                "aeza_settings.json": AEZA_SETTINGS_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
                 if os.path.exists(src):
                     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                     shutil.copy2(src, dest_path)
-                    if arcname in ("aws_accounts.json", "aws_settings.json", "dealers.json"):
+                    if arcname in ("aws_accounts.json", "aws_settings.json", "dealers.json",
+                                   "aeza_accounts.json", "aeza_settings.json"):
                         os.chmod(dest_path, 0o600)   # AWS secret keys / root password
                     restored.append(arcname)
 
@@ -15309,6 +15347,67 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   попыток.
 
 ═══════════════════════
+   🟪 AEZA (Авто IP → ☁️ Хостинги → Aeza)
+═══════════════════════
+
+IP фронта на Aeza меняется кнопкой Aeza
+«Замена IP» через API: основной IPv4
+заменяется на новый, старый освобождается.
+Сервер не перезагружается — новый адрес в
+него прописывает QEMU Guest Agent. Замена
+ПЛАТНАЯ, с баланса ЛК Aeza.
+
+➕ Добавить аккаунт — название и API-ключ
+  (Aeza: Профиль → API ключи). Сообщение с
+  ключом бот сразу удаляет, нерабочий ключ
+  не сохраняется. Хранится в
+  aeza_accounts.json (только root), входит
+  в зашифрованный бэкап RR.
+📋 Аккаунты — 🔍 Проверить (ключ и баланс),
+  🔑 Заменить ключ, 🗑 Удалить (в Aeza ничего
+  не удаляется; ключ удалите в панели сами).
+🔄 Сверить с Aeza — привязать серверы пула
+  к услугам Aeza (☁️ в Авто IP). Сервер
+  сначала добавьте в GOST / Авто IP как
+  обычно, потом сверьте. IP, поменянный в
+  панели вручную, пул тоже подхватит.
+
+💶 Лимит — максимальная цена ОДНОЙ замены.
+  Цена зависит от тарифа: на почасовом это
+  копейки (0,02 €), на месячном — цена IP за
+  остаток срока. Дороже лимита — бот не
+  меняет и присылает алерт.
+🔢 Попыток — сколько раз подряд менять,
+  если новый IP тоже заблокирован.
+🔔 Порог баланса — раз в 30 мин бот
+  проверяет баланс и ключ; ниже порога —
+  уведомление (повтор не чаще раз в 12 ч).
+
+🟢/🔴 Автозамена — как у AWS: при блоке или
+  шейпинге Авто IP сразу переводит на
+  запасной, а IP меняется в фоне. «Хостинг
+  недоступен» — не замена, только алерт с
+  диагнозом (ключ / услуга приостановлена /
+  сервер работает, проблема внутри).
+
+Как идёт замена:
+  1. Перед первой: qemu-guest-agent на
+     сервере должен работать — иначе стоп
+     (сервер остался бы без сети)
+  2. Цена ≤ лимита и хватает баланса
+  3. «Замена IP» → ждём до 10 мин, пока
+     Aeza выдаст новый основной IP
+  4. Пул / роутеры / группы / GOST — на
+     новый IP
+  5. IP в чёрном списке — сразу ещё замена;
+     иначе проверка с сервера: рабочий —
+     готово, заблокирован — в чёрный список
+     и дальше, нет SSH — стоп (проверьте
+     через VNC в панели Aeza)
+🚫 Чёрный список — общий для AWS и Aeza.
+📜 Журнал замен — с потраченной суммой.
+
+═══════════════════════
    ПОДСЕТЬ (/24)
 ═══════════════════════
 
@@ -15697,7 +15796,7 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
     if isp_label in ISP_LIST:
         ordered = _prefer_shared(ordered, isp_label)
     for entry in ordered:
-        if aws_is_swapping(entry["ip"]):
+        if host_is_swapping(entry["ip"]):
             continue   # its server is getting a new address right now
         alt_ok = await asyncio.to_thread(
             ping_via_ssh, entry["ip"],
@@ -15719,7 +15818,7 @@ def _group_spare_candidates(pool: list, exclude_gid: str) -> list:
             busy.add(g["ip"])
     spare = [e for e in pool if e.get("isp") == "grp" and e["ip"] not in busy]
     shared = [e for e in pool if e.get("isp", "all") == "all" and e["ip"] not in busy]
-    return [e for e in spare + shared if not aws_is_swapping(e["ip"])]
+    return [e for e in spare + shared if not host_is_swapping(e["ip"])]
 
 
 async def _auto_ip_check_groups(app, pool: list):
@@ -15747,10 +15846,10 @@ async def _auto_ip_check_groups(app, pool: list):
             auto_ip_down_count[f"g:{gid}"] = 0
             rr_append_history(f"AUTO-GROUP-{gid}: {cur} -> {new_ip} ({reason})")
             if reason == "blocked":
-                aws_swap_bg(cur, "blocked")
+                host_swap_bg(cur, "blocked")
             label = next((e.get("label", "") for e in pool if e["ip"] == new_ip), "")
             reason_text = "🚫 TM заблокировал" if reason == "blocked" else "⚠️ Хостинг недоступен"
-            diag = await aws_diag_suffix(cur) if reason == "hosting" else ""
+            diag = await host_diag_suffix(cur) if reason == "hosting" else ""
             try:
                 await admin_notify(app.bot, ADMIN_ID,
                     f"🔄 <b>Авто-замена IP (группа {escape(name)})</b>\n\n"
@@ -15765,7 +15864,7 @@ async def _auto_ip_check_groups(app, pool: list):
             auto_ip_fail_count[f"g:{gid}"] = 0
             auto_ip_down_count[f"g:{gid}"] = 0
             if reason == "blocked":
-                aws_swap_bg(cur, "blocked")   # no spare: a new IP on the same server is the way out
+                host_swap_bg(cur, "blocked")   # no spare: a new IP on the same server is the way out
             try:
                 await admin_notify(app.bot, ADMIN_ID,
                     f"🚨 <b>Группа {escape(name)}: IP {cur} заблокирован, а замены нет!</b>\n"
@@ -15825,7 +15924,7 @@ async def auto_ip_monitor(app):
                         # ISP mode: only update ISP-specific files, NOT general
                         rr_append_history(f"AUTO-{isp.upper()}: {old_ip} -> {new_ip} ({switch_reason})")
                         if switch_reason == "blocked":
-                            aws_swap_bg(old_ip, "blocked")
+                            host_swap_bg(old_ip, "blocked")
                         auto_ip_fail_count[isp] = 0
                         auto_ip_down_count[isp] = 0
                         label_entry = next((e for e in pool if e["ip"] == new_ip), {})
@@ -15848,7 +15947,7 @@ async def auto_ip_monitor(app):
                         reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
                         shared_note = ("\n🏢📡 Оба провайдера на одном общем IP."
                                        if label_entry.get("isp", "all") == "all" else "")
-                        diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
+                        diag = await host_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                         try:
                             await admin_notify(app.bot, 
                                 ADMIN_ID,
@@ -15866,7 +15965,7 @@ async def auto_ip_monitor(app):
                         auto_ip_fail_count[isp] = 0
                         auto_ip_down_count[isp] = 0
                         if switch_reason == "blocked":
-                            aws_swap_bg(current_ip, "blocked")
+                            host_swap_bg(current_ip, "blocked")
                         try:
                             await admin_notify(app.bot, 
                                 ADMIN_ID,
@@ -15902,13 +16001,13 @@ async def auto_ip_monitor(app):
                         save_routers(_rt)
                     rr_append_history(f"AUTO: {old_ip} -> {new_ip} ({'+'.join(changed)}, {switch_reason})")
                     if switch_reason == "blocked":
-                        aws_swap_bg(old_ip, "blocked")
+                        host_swap_bg(old_ip, "blocked")
                     auto_ip_fail_count["agts"] = 0
                     auto_ip_down_count["agts"] = 0
                     label_entry = next((e for e in pool if e["ip"] == new_ip), {})
                     label = label_entry.get("label", new_ip)
                     reason_text = "🚫 TM заблокировал" if switch_reason == "blocked" else "⚠️ Хостинг недоступен"
-                    diag = await aws_diag_suffix(old_ip) if switch_reason == "hosting" else ""
+                    diag = await host_diag_suffix(old_ip) if switch_reason == "hosting" else ""
                     try:
                         await admin_notify(app.bot, 
                             ADMIN_ID,
@@ -15926,7 +16025,7 @@ async def auto_ip_monitor(app):
                     auto_ip_fail_count["agts"] = 0
                     auto_ip_down_count["agts"] = 0
                     if switch_reason == "blocked":
-                        aws_swap_bg(current_ip, "blocked")
+                        host_swap_bg(current_ip, "blocked")
                     try:
                         await admin_notify(app.bot, 
                             ADMIN_ID,
@@ -16460,8 +16559,8 @@ def bl_clear(section: str):
 async def aws_bl_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
     q = update.callback_query
     d = _bl_load()
-    lines = ["🚫 <b>Чёрный список IP (AWS)</b>",
-             "IP из этого списка бот не поставит на сервер при замене — сразу освободит и закажет следующий.",
+    lines = ["🚫 <b>Чёрный список IP</b> (общий для AWS и Aeza)",
+             "IP из этого списка бот не оставит на сервере при замене — сразу возьмёт следующий.",
              ""]
     for sec, title in AWS_BL_SECTIONS.items():
         lines.append(f"{title}: <b>{len(d[sec])}</b>")
@@ -16469,7 +16568,7 @@ async def aws_bl_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: 
         lines += ["", note]
     kb = [[InlineKeyboardButton(f"{title} ({len(d[sec])})", callback_data=f"aws_bl_sec:{sec}")]
           for sec, title in AWS_BL_SECTIONS.items()]
-    kb.append([InlineKeyboardButton("◀️ AWS", callback_data="aws_menu")])
+    kb.append([InlineKeyboardButton("◀️ Хостинги", callback_data="host_menu")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
 
@@ -16897,11 +16996,12 @@ async def aws_swap_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: s
         await safe_edit_text(q, context, "\n".join(log[-14:]))
 
     await safe_edit_text(q, context, log[0])
-    res = await aws_swap_ip(ip, reason, progress, force=True)
+    res = await host_swap_ip(ip, reason, progress, force=True)
     pc = context.user_data.get("aip_ping", {})
     pc.pop(ip, None)                       # old address is gone from the pool
-    await safe_edit_text(q, context, aws_result_text(res), parse_mode="HTML",
-                         reply_markup=_aws_back_kb(back_cb, "◀️ Пинг" if back_cb == "aip_pgl" else "◀️ AWS"))
+    back_lbl = {"aip_pgl": "◀️ Пинг", "aeza_menu": "◀️ Aeza"}.get(back_cb, "◀️ AWS")
+    await safe_edit_text(q, context, host_result_text(res), parse_mode="HTML",
+                         reply_markup=_aws_back_kb(back_cb, back_lbl))
 
 
 async def aws_rootpw_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -17112,23 +17212,7 @@ async def aws_del_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: st
 
 
 async def aws_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    try:
-        with open(AWS_SWAP_LOG_FILE, encoding="utf-8") as f:
-            log = json.load(f)
-    except Exception:
-        log = []
-    lines = ["📜 <b>Журнал замен AWS</b> (последние 15)", ""]
-    for x in reversed(log[-15:]):
-        when = datetime.fromtimestamp(x.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M")
-        mark = "✅" if x.get("ok") else ("⏭" if x.get("skipped") else "⚠️")
-        why = AWS_REASONS.get(x.get("reason"), x.get("reason", ""))
-        tail = f"{x.get('new')}" if x.get("ok") else escape(x.get("error", ""))
-        lines.append(f"{mark} {when} {escape(x.get('label', ''))} · {x.get('old')} ({why}) → {tail} "
-                     f"· попыток {x.get('attempts', 0)}")
-    if not log:
-        lines.append("Пусто.")
-    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aws_back_kb())
+    await swap_log_view(update, context, "aws")
 
 
 # --- automatic swaps (Auto IP / Shaping Watch) ---
@@ -17586,7 +17670,7 @@ async def aws_delete_server(ip: str) -> dict:
 # the others are placeholders until their stage is built.
 HOST_PROVIDERS = [
     ("aws", "🟧 AWS Lightsail", "aws_menu"),
-    ("aeza", "🟪 Aeza", None),
+    ("aeza", "🟪 Aeza", "aeza_menu"),
     ("azure", "🟦 Azure", None),
     ("ovh", "🔷 OVH", None),
 ]
@@ -17609,10 +17693,16 @@ async def host_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: st
             n_srv = sum(1 for e in pool if e.get("aws"))
             auto = "🟢" if aws_settings().get("autoswap") else "🔴"
             lines.append(f"{label}: аккаунтов <b>{n_acc}</b>, серверов <b>{n_srv}</b>, автозамена {auto}")
+        elif pid == "aeza":
+            n_acc = len(load_aeza_accounts())
+            n_srv = sum(1 for e in pool if e.get("aeza"))
+            auto = "🟢" if aeza_settings().get("autoswap") else "🔴"
+            lines.append(f"{label}: аккаунтов <b>{n_acc}</b>, серверов <b>{n_srv}</b>, автозамена {auto}")
         else:
             lines.append(f"{label}: ⏳ в разработке")
         kb.append([InlineKeyboardButton(label if cb else f"{label} ⏳",
                                         callback_data=cb or f"host_soon:{pid}")])
+    kb.append([InlineKeyboardButton("🚫 Чёрный список (общий)", callback_data="aws_bl")])
     kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
@@ -18030,6 +18120,880 @@ async def aws_sync_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     linked = sum(1 for e in load_ip_pool() if e.get("aws"))
     lines.append(f"\nПривязано к AWS: {linked}")
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aws_back_kb())
+
+
+# =====================================================================
+#  AEZA — accounts, API, pool sync, IP swap
+# =====================================================================
+# API docs: https://my.aeza.net/api/v2/docs. The key goes in the x-api-key
+# header; it is typed into the bot (message deleted at once) and kept in
+# AEZA_ACCOUNTS_FILE (0600, never logged, never shown in full).
+# Money in the API is in cents: changePrice 2 = 0.02 €.
+# A swap is Aeza's own «Замена IP»: the main IPv4 is replaced, QEMU Guest
+# Agent writes the new address into the server, the old one is released.
+# A pool entry bound to Aeza carries e["aeza"] = {"account", "service"}.
+AEZA_API = "https://my.aeza.net/api/v2"
+AEZA_ACCOUNTS_FILE = "/root/monitor_bot/aeza_accounts.json"
+AEZA_SETTINGS_FILE = "/root/monitor_bot/aeza_settings.json"
+AEZA_SWAP_WAIT_S = 600          # how long to wait for Aeza to hand out the new IP
+AEZA_POLL_S = 15
+AEZA_SETTLE_S = 20              # wait after the new IP shows up before probing it
+AEZA_WATCH_S = 30 * 60          # balance / key watch interval
+AEZA_LOW_BAL_REPEAT_S = 12 * 3600
+AEZA_FAIL_COOLDOWN_S = 3 * 3600
+AEZA_STATUS_RU = {"active": "работает", "activation_wait": "активируется", "suspended": "приостановлена",
+                  "prolong_wait": "ждёт продления (баланс?)", "deleted": "удалена",
+                  "blocked": "заблокирована хостингом", "rescue": "режим восстановления"}
+aeza_swapping = set()           # (account, service) being swapped right now
+aeza_swapping_ips = set()
+aeza_fail_until = {}
+aeza_balance_cache = {}         # account id -> (cents, ts)
+
+
+def load_aeza_accounts() -> list:
+    try:
+        with open(AEZA_ACCOUNTS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def save_aeza_accounts(accounts: list):
+    atomic_write(AEZA_ACCOUNTS_FILE, json.dumps(accounts, ensure_ascii=False), mode=0o600)
+
+
+def aeza_account(acc_id: str):
+    return next((a for a in load_aeza_accounts() if a.get("id") == acc_id), None)
+
+
+def aeza_settings() -> dict:
+    try:
+        with open(AEZA_SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d.setdefault("autoswap", False)
+    d.setdefault("max_price", 50)       # cents per one replacement
+    d.setdefault("max_attempts", 10)
+    d.setdefault("low_balance", 100)    # cents: warn below this
+    return d
+
+
+def aeza_save_settings(d: dict):
+    atomic_write(AEZA_SETTINGS_FILE, json.dumps(d, ensure_ascii=False), mode=0o600)
+
+
+def aeza_eur(cents) -> str:
+    try:
+        return f"{int(cents) / 100:.2f} €".replace(".", ",")
+    except Exception:
+        return "? €"
+
+
+def _aeza_mask(key: str) -> str:
+    key = key or ""
+    return f"…{key[-4:]}" if len(key) > 4 else "…"
+
+
+def _aeza_req(acc: dict, method: str, path: str, body=None, timeout: int = 30) -> tuple:
+    """Blocking. (True, parsed json) or (False, short error). Never contains the key."""
+    try:
+        r = requests.request(method, AEZA_API + path, json=body, timeout=timeout,
+                             headers={"x-api-key": acc.get("key", ""), "Accept": "application/json"})
+    except Exception as e:
+        return False, f"нет связи с Aeza: {type(e).__name__}"
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+    if r.status_code >= 400:
+        msg = ""
+        if isinstance(data, dict):
+            m = data.get("message") or data.get("error") or ""
+            msg = ", ".join(map(str, m)) if isinstance(m, list) else str(m)
+        if r.status_code in (401, 403):
+            return False, f"ключ не принят (HTTP {r.status_code}) {msg}".strip()
+        return False, f"HTTP {r.status_code} {msg}".strip()[:300]
+    if data is None:
+        return False, f"непонятный ответ Aeza (HTTP {r.status_code})"
+    return True, data
+
+
+def aeza_me(acc: dict) -> tuple:
+    ok, d = _aeza_req(acc, "GET", "/accounts/me")
+    if ok and isinstance(d, dict) and "balance" in d:
+        aeza_balance_cache[acc["id"]] = (int(d.get("balance") or 0), time.time())
+    return ok, d
+
+
+def aeza_list_services(acc: dict) -> tuple:
+    out, offset = [], 0
+    while True:
+        ok, d = _aeza_req(acc, "GET", f"/services?offset={offset}&limit=50")
+        if not ok:
+            return False, d
+        items = (d or {}).get("items") or []
+        out += items
+        if len(items) < 50 or len(out) >= int((d or {}).get("total") or 0):
+            return True, out
+        offset += 50
+
+
+def aeza_ipv4(acc: dict, sid) -> tuple:
+    ok, d = _aeza_req(acc, "GET", f"/services/{int(sid)}/networks/ipv4")
+    return (True, (d or {}).get("items") or []) if ok else (False, d)
+
+
+def aeza_service(acc: dict, sid) -> tuple:
+    return _aeza_req(acc, "GET", f"/services/{int(sid)}")
+
+
+def aeza_change_price(acc: dict, sid) -> tuple:
+    ok, d = _aeza_req(acc, "GET", f"/services/{int(sid)}/networks/ipv4/price")
+    if not ok:
+        return False, d
+    try:
+        return True, int(d.get("changePrice"))
+    except Exception:
+        return False, "Aeza не сообщила цену замены"
+
+
+def aeza_change_ip(acc: dict, sid, ip_key: str) -> tuple:
+    return _aeza_req(acc, "POST", f"/services/{int(sid)}/networks/ipv4/{ip_key}/change",
+                     {"method": "balance"}, timeout=60)
+
+
+# --- pool sync ---
+
+def aeza_fetch_all() -> tuple:
+    """Blocking. ([{"account","service","ip","name","status"}], [(note, text)])."""
+    services, errors = [], []
+    for acc in load_aeza_accounts():
+        ok, items = aeza_list_services(acc)
+        if not ok:
+            errors.append((acc.get("note") or acc["id"], items))
+            continue
+        for s in items:
+            if s.get("status") == "deleted":
+                continue
+            services.append({"account": acc["id"], "service": s.get("id"), "ip": s.get("ip") or "",
+                             "name": s.get("name", ""), "status": s.get("status", "")})
+    return services, errors
+
+
+def aeza_apply_sync(services: list) -> dict:
+    """Same rules as aws_apply_sync: the binding key is account+service.
+    Pass 1: a bound entry whose service now shows another IP -> pool_replace_ip.
+    Pass 2: bind pool entries whose IP is a service's IP."""
+    rep = {"moved": [], "linked": [], "missing": [], "unpooled": []}
+    by_key = {(s["account"], s["service"]): s for s in services}
+    for e in load_ip_pool():
+        a = e.get("aeza")
+        if not a:
+            continue
+        s = by_key.get((a.get("account"), a.get("service")))
+        if s is None:
+            rep["missing"].append((e["ip"], e.get("label", ""), str(a.get("service", ""))))
+            continue
+        if s["ip"] and s["ip"] != e["ip"]:
+            if s["ip"] not in {x["ip"] for x in load_ip_pool()}:
+                pool_replace_ip(e["ip"], s["ip"], "(сверка Aeza)")
+                rep["moved"].append((e["ip"], s["ip"], e.get("label", "")))
+    pool = load_ip_pool()
+    by_ip = {s["ip"]: s for s in services if s["ip"]}
+    changed = False
+    for e in pool:
+        s = by_ip.get(e["ip"])
+        if not s or e.get("aws"):
+            continue
+        link = {"account": s["account"], "service": s["service"]}
+        if e.get("aeza") != link:
+            if not e.get("aeza"):
+                rep["linked"].append((e["ip"], e.get("label", "")))
+            e["aeza"] = link
+            changed = True
+    if changed:
+        save_ip_pool(pool)
+    pool_ips = {e["ip"] for e in load_ip_pool()}
+    for s in services:
+        if s["ip"] and s["ip"] not in pool_ips:
+            rep["unpooled"].append((s["ip"], s["name"], s["account"]))
+    return rep
+
+
+# --- swap ---
+
+def _aeza_key(link: dict) -> tuple:
+    return (link.get("account"), link.get("service"))
+
+
+def aeza_is_swapping(ip: str) -> bool:
+    if ip in aeza_swapping_ips:
+        return True
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    return bool(e and e.get("aeza") and _aeza_key(e["aeza"]) in aeza_swapping)
+
+
+async def _aeza_wait_new_ip(acc: dict, sid, old_ip: str, say) -> tuple:
+    """Poll until the old address is gone and the service has a main IP.
+    (new_ip, "") or ("", error)."""
+    deadline = time.time() + AEZA_SWAP_WAIT_S
+    last_err = ""
+    while time.time() < deadline:
+        await asyncio.sleep(AEZA_POLL_S)
+        ok, items = await asyncio.to_thread(aeza_ipv4, acc, sid)
+        if not ok:
+            last_err = items
+            continue
+        ips = [i.get("value") for i in items if i.get("value") and i.get("status", "active") == "active"]
+        if old_ip in ips or not ips:
+            continue
+        ok, s = await asyncio.to_thread(aeza_service, acc, sid)
+        main = (s or {}).get("ip") if ok else ""
+        if main and main != old_ip:
+            return main, ""
+        if len(ips) == 1:
+            return ips[0], ""
+    return "", ("за 10 мин Aeza не выдала новый IP — проверьте услугу в панели"
+                + (f" ({last_err})" if last_err else ""))
+
+
+async def aeza_swap_ip(old_ip: str, reason: str, progress=None, force: bool = False) -> dict:
+    """Give the Aeza server behind pool IP `old_ip` a working new IP.
+
+    Per attempt: price check (limit) -> balance check -> «Замена IP» paid from
+    the balance -> wait until Aeza shows the new main IP -> pool_replace_ip ->
+    blacklisted? swap again : probe (check_front_status) -> blocked? blacklist
+    and swap again; no SSH twice -> stop.
+    Before the first swap: QEMU Guest Agent must be active, otherwise the
+    server would keep the old address in its config and drop off the net."""
+    res = {"ok": False, "skipped": False, "old_ip": old_ip, "new_ip": old_ip, "attempts": 0,
+           "tried": [], "error": "", "label": "", "reason": reason, "prov": "aeza", "cost": 0}
+
+    async def say(line):
+        if progress:
+            try:
+                await progress(line)
+            except Exception:
+                pass
+
+    entry = next((e for e in load_ip_pool() if e["ip"] == old_ip), None)
+    if not entry or not entry.get("aeza"):
+        res.update(skipped=True, error="IP не привязан к Aeza")
+        return res
+    res["label"] = label = entry.get("label", "")
+    st = aeza_settings()
+    if reason != "manual" and not force and not st.get("autoswap"):
+        res.update(skipped=True, error="автозамена Aeza выключена")
+        return res
+    link = dict(entry["aeza"])
+    key = _aeza_key(link)
+    if key in aeza_swapping:
+        res.update(skipped=True, error="замена этого сервера уже идёт")
+        return res
+    acc = aeza_account(link.get("account"))
+    if not acc:
+        res.update(skipped=True, error="аккаунт Aeza не найден в боте")
+        return res
+    sid = link["service"]
+    user, pwd = entry.get("ssh_user", "root"), entry.get("ssh_pass", "")
+
+    aeza_swapping.add(key)
+    touched = {old_ip}
+    aeza_swapping_ips.add(old_ip)
+    started = time.time()
+    try:
+        ok, out = await asyncio.to_thread(ssh_exec, old_ip, 22, user, pwd,
+                                          "systemctl is-active qemu-guest-agent")
+        if ok and out.strip().splitlines()[-1:] != ["active"]:
+            res["error"] = ("на сервере не работает qemu-guest-agent — после замены сервер "
+                            "остался бы без сети. Включите: systemctl enable --now qemu-guest-agent")
+            return res
+        if not ok:
+            await say("⚠️ Нет SSH к серверу — qemu-guest-agent не проверен, продолжаю.")
+        if reason in ("blocked", "shaping"):
+            bl_add(old_ip, reason, label)
+        current_ip = old_ip
+        seen = {old_ip}
+        max_att = max(1, int(st.get("max_attempts") or 10))
+        for attempt in range(1, max_att + 1):
+            res["attempts"] = attempt
+            ok, price = await asyncio.to_thread(aeza_change_price, acc, sid)
+            if not ok:
+                res["error"] = f"Aeza: {price}"
+                return res
+            if price > int(st.get("max_price") or 0):
+                res["error"] = (f"замена стоит {aeza_eur(price)} — выше лимита "
+                                f"{aeza_eur(st.get('max_price'))}")
+                return res
+            ok, me = await asyncio.to_thread(aeza_me, acc)
+            if ok and int(me.get("balance") or 0) < price:
+                res["error"] = (f"на балансе Aeza {aeza_eur(me.get('balance'))}, "
+                                f"а замена стоит {aeza_eur(price)} — пополните баланс")
+                return res
+            ok, items = await asyncio.to_thread(aeza_ipv4, acc, sid)
+            if not ok:
+                res["error"] = f"Aeza: {items}"
+                return res
+            cur = next((i for i in items if i.get("value") == current_ip), None)
+            if not cur:
+                res["error"] = f"у услуги Aeza нет IP {current_ip} — нажмите «🔄 Сверить с Aeza»"
+                return res
+            ok, r = await asyncio.to_thread(aeza_change_ip, acc, sid, cur.get("key"))
+            if not ok:
+                res["error"] = f"Aeza не приняла замену: {r}"
+                return res
+            res["cost"] += price
+            await say(f"[{attempt}] 💶 Замена заказана ({aeza_eur(price)}), жду новый IP от Aeza...")
+            new_ip, err = await _aeza_wait_new_ip(acc, sid, current_ip, say)
+            if not new_ip:
+                res["error"] = err
+                return res
+            touched.add(new_ip)
+            aeza_swapping_ips.add(new_ip)
+            pool_replace_ip(current_ip, new_ip,
+                            f"(Aeza {AWS_REASONS.get(reason, reason)}, попытка {attempt})")
+            current_ip = res["new_ip"] = new_ip
+            why = bl_hit(new_ip) or ("уже был в этой замене" if new_ip in seen else "")
+            seen.add(new_ip)
+            if why:
+                res["tried"].append((new_ip, why))
+                await say(f"[{attempt}] 🚫 {new_ip} — {why}, меняю ещё раз")
+                continue
+            await say(f"[{attempt}] ⏳ {new_ip} на сервере, жду {AEZA_SETTLE_S} с и проверяю...")
+            await asyncio.sleep(AEZA_SETTLE_S)
+            status, _ = await asyncio.to_thread(check_front_status, new_ip, user, pwd)
+            if status == "front_down":
+                await say(f"[{attempt}] ⏳ Пока нет SSH, жду ещё {AEZA_SETTLE_S * 3} с...")
+                await asyncio.sleep(AEZA_SETTLE_S * 3)
+                status, _ = await asyncio.to_thread(check_front_status, new_ip, user, pwd)
+            if status == "ok":
+                res["tried"].append((new_ip, "рабочий"))
+                res["ok"] = True
+                return res
+            if status == "front_down":
+                res["tried"].append((new_ip, "нет SSH"))
+                res["error"] = (f"после замены на {new_ip} сервер недоступен по SSH — "
+                                f"проверьте его через VNC в панели Aeza")
+                return res
+            res["tried"].append((new_ip, "заблокирован"))
+            bl_add(new_ip, "blocked", label)
+            await say(f"[{attempt}] 🔴 {new_ip} тоже заблокирован, дальше...")
+        res["error"] = f"{max_att} попыток без рабочего IP"
+        return res
+    except Exception as e:
+        res["error"] = f"сбой: {type(e).__name__}: {e}"[:300]
+        return res
+    finally:
+        aeza_swapping.discard(key)
+        aeza_swapping_ips.difference_update(touched)
+        _aws_log_add({"ts": int(started), "dur": int(time.time() - started), "label": label,
+                      "prov": "aeza", "reason": reason, "old": old_ip, "new": res["new_ip"],
+                      "ok": res["ok"], "skipped": res["skipped"], "attempts": res["attempts"],
+                      "tried": res["tried"], "error": res["error"], "cost": res["cost"]})
+
+
+def aeza_swap_bg(ip: str, reason: str) -> bool:
+    if not aeza_settings().get("autoswap"):
+        return False
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e or not e.get("aeza"):
+        return False
+    key = _aeza_key(e["aeza"])
+    if key in aeza_swapping or aeza_fail_until.get(key, 0) > time.time():
+        return False
+    try:
+        asyncio.get_running_loop().create_task(_aeza_swap_and_notify(ip, reason, key))
+    except RuntimeError:
+        return False
+    return True
+
+
+async def _aeza_swap_and_notify(ip: str, reason: str, key: tuple):
+    res = await aeza_swap_ip(ip, reason)
+    if res["skipped"]:
+        return
+    text = host_result_text(res)
+    if res["ok"]:
+        who = ip_in_use(res["new_ip"])
+        text += ("\nСейчас на нём: " + escape(", ".join(who)) if who
+                 else "\nСейчас свободен — стал запасным.")
+    else:
+        aeza_fail_until[key] = time.time() + AEZA_FAIL_COOLDOWN_S
+        text += ("\n\nАвтозамена этого сервера приостановлена на 3 ч. "
+                 "Заменить вручную: ☁️ Хостинги → Aeza → 🔁 Заменить IP сервера.")
+    if _aws_app is not None:
+        await admin_notify(_aws_app.bot, ADMIN_ID, text, parse_mode="HTML")
+
+
+def aeza_diag_line(ip: str) -> str:
+    """Blocking. Why an Aeza front may be dead: key / balance / service status."""
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e or not e.get("aeza"):
+        return ""
+    acc = aeza_account(e["aeza"].get("account"))
+    if not acc:
+        return ""
+    name = acc.get("note", acc["id"])
+    ok, s = aeza_service(acc, e["aeza"].get("service"))
+    if not ok:
+        return f"☁️ Aeza {name}: {s}."
+    status = s.get("status", "")
+    if status == "active":
+        return f"☁️ Aeza {name}: услуга работает — проблема внутри сервера (SSH/сеть)."
+    return f"☁️ Aeza {name}: услуга {AEZA_STATUS_RU.get(status, status or '?')}."
+
+
+async def aeza_account_watch(app):
+    """Every 30 min: the key still works, the balance is above the limit."""
+    await asyncio.sleep(120)
+    last_low, fails = {}, {}
+    while True:
+        try:
+            for acc in load_aeza_accounts():
+                ok, me = await asyncio.to_thread(aeza_me, acc)
+                name = escape(acc.get("note", acc["id"]))
+                if not ok:
+                    fails[acc["id"]] = fails.get(acc["id"], 0) + 1
+                    if fails[acc["id"]] == 2:
+                        await admin_notify(app.bot, ADMIN_ID,
+                            f"☁️ <b>Aeza {name}</b>: API не отвечает или ключ не принят\n"
+                            f"<code>{escape(str(me))}</code>", parse_mode="HTML")
+                    continue
+                fails[acc["id"]] = 0
+                bal, low = int(me.get("balance") or 0), int(aeza_settings().get("low_balance") or 0)
+                if bal < low and time.time() - last_low.get(acc["id"], 0) > AEZA_LOW_BAL_REPEAT_S:
+                    last_low[acc["id"]] = time.time()
+                    await admin_notify(app.bot, ADMIN_ID,
+                        f"💶 <b>Aeza {name}</b>: на балансе {aeza_eur(bal)} (порог {aeza_eur(low)}).\n"
+                        f"Пополните — иначе замена IP не пройдёт.", parse_mode="HTML")
+                elif bal >= low:
+                    last_low.pop(acc["id"], None)
+        except Exception as ex:
+            logger.warning("aeza_account_watch: %s", ex)
+        await asyncio.sleep(AEZA_WATCH_S)
+
+
+# --- provider-neutral helpers (Auto IP, shaping, ping use these) ---
+
+def host_is_swapping(ip: str) -> bool:
+    return aws_is_swapping(ip) or aeza_is_swapping(ip)
+
+
+def host_swap_bg(ip: str, reason: str) -> bool:
+    return aws_swap_bg(ip, reason) or aeza_swap_bg(ip, reason)
+
+
+def host_of(e: dict) -> str:
+    return "aws" if (e or {}).get("aws") else ("aeza" if (e or {}).get("aeza") else "")
+
+
+async def host_swap_ip(ip: str, reason: str, progress=None, force: bool = False) -> dict:
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if host_of(e) == "aeza":
+        return await aeza_swap_ip(ip, reason, progress, force)
+    return await aws_swap_ip(ip, reason, progress, force)
+
+
+async def host_diag_suffix(ip: str) -> str:
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    prov = host_of(e)
+    if prov == "aws":
+        return await aws_diag_suffix(ip)
+    if prov != "aeza":
+        return ""
+    try:
+        line = await asyncio.wait_for(asyncio.to_thread(aeza_diag_line, ip), timeout=40)
+    except Exception:
+        return ""
+    return f"\n{escape(line)}" if line else ""
+
+
+def host_result_text(res: dict) -> str:
+    if res.get("prov") != "aeza":
+        return aws_result_text(res)
+    text = aws_result_text(res).replace("☁️ AWS", "☁️ Aeza", 1).replace("<b>AWS:", "<b>Aeza:", 1)
+    if res.get("cost"):
+        text += f"\nПотрачено: {aeza_eur(res['cost'])}"
+    return text
+
+
+def _host_footprint(field: str, acc_id: str) -> tuple:
+    free, busy = [], []
+    for e in load_ip_pool():
+        if (e.get(field) or {}).get("account") != acc_id:
+            continue
+        who = ip_in_use(e["ip"])
+        (busy.append((e, who)) if who else free.append(e))
+    return free, busy
+
+
+def aeza_account_purge(acc_id: str) -> tuple:
+    """Like aws_account_purge: free entries leave Auto IP and GOST, busy ones
+    stay without the Aeza binding."""
+    free, busy = _host_footprint("aeza", acc_id)
+    save_aeza_accounts([a for a in load_aeza_accounts() if a.get("id") != acc_id])
+    gone = {e["ip"] for e in free}
+    pool = []
+    for e in load_ip_pool():
+        if e["ip"] in gone:
+            continue
+        if (e.get("aeza") or {}).get("account") == acc_id:
+            e.pop("aeza", None)
+        pool.append(e)
+    save_ip_pool(pool)
+    servers = load_gost_servers()
+    if any(ip in servers for ip in gone):
+        for ip in gone:
+            servers.pop(ip, None)
+        save_gost_servers(servers)
+    for ip in gone:
+        rr_append_history(f"POOL: {ip} удалён вместе с аккаунтом Aeza {acc_id}")
+    return free, busy
+
+
+# --- UI ---
+
+def _aeza_back_kb(cb: str = "aeza_menu", label: str = "◀️ Aeza"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=cb)]])
+
+
+def _aeza_bal_text(acc_id: str) -> str:
+    v = aeza_balance_cache.get(acc_id)
+    return aeza_eur(v[0]) if v else "?"
+
+
+async def aeza_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    q = update.callback_query
+    accounts = load_aeza_accounts()
+    pool = load_ip_pool()
+    st = aeza_settings()
+    lines = ["🟪 <b>Aeza</b>", ""]
+    if note:
+        lines += [note, ""]
+    lines.append(f"Аккаунтов: <b>{len(accounts)}</b>")
+    for a in accounts:
+        lines.append(f"  • {escape(a.get('note', a['id']))} — баланс {_aeza_bal_text(a['id'])} · "
+                     f"ключ {_aeza_mask(a.get('key'))}")
+    lines.append(f"\nСерверов пула привязано к Aeza: <b>{sum(1 for e in pool if e.get('aeza'))}</b> из {len(pool)}")
+    lines.append(f"Автозамена при блоке/шейпинге: <b>{'🟢 ВКЛ' if st['autoswap'] else '🔴 ВЫКЛ'}</b>")
+    lines.append(f"Лимит цены одной замены: <b>{aeza_eur(st['max_price'])}</b> · попыток до "
+                 f"<b>{st['max_attempts']}</b> · предупреждать при балансе ниже <b>{aeza_eur(st['low_balance'])}</b>")
+    if aeza_swapping:
+        lines.append(f"⏳ Сейчас меняется: {len(aeza_swapping)}")
+    kb = [[InlineKeyboardButton("➕ Добавить аккаунт", callback_data="aeza_add"),
+           InlineKeyboardButton("📋 Аккаунты", callback_data="aeza_accs")],
+          [InlineKeyboardButton("🔴 Выключить автозамену" if st["autoswap"] else "🟢 Включить автозамену",
+                                callback_data="aeza_auto")],
+          [InlineKeyboardButton(f"💶 Лимит {aeza_eur(st['max_price'])}", callback_data="aeza_set:max_price"),
+           InlineKeyboardButton(f"🔢 Попыток {st['max_attempts']}", callback_data="aeza_set:max_attempts")],
+          [InlineKeyboardButton(f"🔔 Порог баланса {aeza_eur(st['low_balance'])}", callback_data="aeza_set:low_balance")],
+          [InlineKeyboardButton("🔁 Заменить IP сервера", callback_data="aeza_swap"),
+           InlineKeyboardButton("📜 Журнал замен", callback_data="aeza_log")],
+          [InlineKeyboardButton("🔄 Сверить с Aeza", callback_data="aeza_sync"),
+           InlineKeyboardButton("🚫 Чёрный список", callback_data="aws_bl")],
+          [InlineKeyboardButton("◀️ Хостинги", callback_data="host_menu")]]
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aeza_toggle_autoswap(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = aeza_settings()
+    d["autoswap"] = not d["autoswap"]
+    aeza_save_settings(d)
+    if d["autoswap"]:
+        aeza_fail_until.clear()
+    await aeza_menu(update, context, "🟢 Автозамена Aeza включена." if d["autoswap"]
+                    else "🔴 Автозамена Aeza выключена.")
+
+
+AEZA_SET_PROMPTS = {
+    "max_price": "💶 Максимальная цена ОДНОЙ замены IP в евро, например <code>0.50</code>.\n"
+                 "Если Aeza попросит больше (на месячном тарифе замена дороже) — бот не меняет и присылает алерт.",
+    "max_attempts": "🔢 Сколько раз подряд менять IP, если новый тоже заблокирован (1–30):",
+    "low_balance": "🔔 Предупреждать, когда баланс Aeza ниже (в евро), например <code>1</code>:",
+}
+
+
+async def aeza_set_start(update: Update, context: ContextTypes.DEFAULT_TYPE, what: str):
+    if what not in AEZA_SET_PROMPTS:
+        await aeza_menu(update, context)
+        return
+    _clear_awaits(context)
+    context.user_data['await_aeza'] = {"step": "set", "what": what}
+    await safe_edit_text(update.callback_query, context, AEZA_SET_PROMPTS[what], parse_mode="HTML",
+                         reply_markup=_aeza_back_kb("aeza_menu", "❌ Отмена"))
+
+
+def _aeza_parse_setting(what: str, text: str):
+    t = text.strip().replace(",", ".").replace("€", "").strip()
+    try:
+        if what == "max_attempts":
+            v = int(t)
+            return v if 1 <= v <= 30 else None
+        v = round(float(t) * 100)
+        return v if 0 <= v <= 100000 else None
+    except ValueError:
+        return None
+
+
+async def aeza_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str = ""):
+    q = update.callback_query
+    _clear_awaits(context)
+    if acc_id:
+        acc = aeza_account(acc_id)
+        if not acc:
+            await aeza_menu(update, context, "Аккаунт не найден.")
+            return
+        context.user_data['await_aeza'] = {"step": "key", "id": acc_id, "note": acc.get("note", "")}
+        text = f"🔑 Новый API-ключ для <b>{escape(acc.get('note', acc_id))}</b>. Пришлите ключ:"
+    else:
+        context.user_data['await_aeza'] = {"step": "note"}
+        text = ("➕ <b>Новый аккаунт Aeza</b>\n\n"
+                "Шаг 1/2. Пришлите название (заметку), например: <code>Основной</code>")
+    await safe_edit_text(q, context, text, parse_mode="HTML",
+                         reply_markup=_aeza_back_kb("aeza_menu", "❌ Отмена"))
+
+
+async def aeza_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = context.user_data.get('await_aeza') or {}
+    text = (update.message.text or "").strip()
+    step = st.get("step")
+    cancel_kb = _aeza_back_kb("aeza_menu", "❌ Отмена")
+
+    if step == "set":
+        v = _aeza_parse_setting(st["what"], text)
+        if v is None:
+            await update.message.reply_text("Не понял число. Ещё раз:", reply_markup=cancel_kb)
+            return
+        context.user_data.pop('await_aeza', None)
+        d = aeza_settings()
+        d[st["what"]] = v
+        aeza_save_settings(d)
+        shown = str(v) if st["what"] == "max_attempts" else aeza_eur(v)
+        await update.message.reply_text(f"✅ Сохранено: {shown}", reply_markup=_aeza_back_kb())
+        return
+
+    if step == "note":
+        if not text or len(text) > 40:
+            await update.message.reply_text("Название 1–40 символов. Ещё раз:", reply_markup=cancel_kb)
+            return
+        st.update(step="key", note=text)
+        context.user_data['await_aeza'] = st
+        await update.message.reply_text(
+            "Шаг 2/2. Пришлите <b>API-ключ</b> (Профиль → API ключи). Сообщение с ключом бот сразу удалит.",
+            parse_mode="HTML", reply_markup=cancel_kb)
+        return
+
+    if step != "key":
+        context.user_data.pop('await_aeza', None)
+        return
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if not text or len(text) > 200 or " " in text:
+        await update.message.reply_text("Это не похоже на ключ. Сообщение удалено. Ещё раз:",
+                                        reply_markup=cancel_kb)
+        return
+    context.user_data.pop('await_aeza', None)
+    accounts = load_aeza_accounts()
+    old = next((a for a in accounts if a.get("id") == st.get("id")), None)
+    used = {a.get("id") for a in accounts}
+    new_id = st.get("id") or next(v for v in iter(lambda: os.urandom(3).hex(), None) if v not in used)
+    acc = {"id": new_id, "note": st.get("note", ""), "key": text,
+           "added": (old or {}).get("added") or datetime.now(TM_TZ).strftime("%Y-%m-%d %H:%M")}
+    msg = await update.message.reply_text("Сообщение удалено. 🔍 Проверяю ключ...")
+    ok, me = await asyncio.to_thread(aeza_me, acc)
+    if not ok:
+        await msg.edit_text(f"🔴 Ключ не работает, аккаунт НЕ сохранён:\n<code>{escape(str(me))}</code>",
+                            parse_mode="HTML", reply_markup=_aeza_back_kb())
+        return
+    ok, items = await asyncio.to_thread(aeza_list_services, acc)
+    n = len([s for s in items if s.get("status") != "deleted"]) if ok else "?"
+    if old:
+        accounts[accounts.index(old)] = acc
+    else:
+        accounts.append(acc)
+    save_aeza_accounts(accounts)
+    await msg.edit_text(
+        f"✅ Аккаунт <b>{escape(acc['note'])}</b> {'обновлён' if old else 'добавлен'} "
+        f"(ключ {_aeza_mask(text)}, баланс {aeza_eur(me.get('balance'))}, услуг: {n}).\n\n"
+        f"Нажмите «🔄 Сверить с Aeza», чтобы привязать его серверы к пулу.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Сверить с Aeza", callback_data="aeza_sync")],
+            [InlineKeyboardButton("◀️ Aeza", callback_data="aeza_menu")]]))
+
+
+async def aeza_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    accounts = load_aeza_accounts()
+    kb = [[InlineKeyboardButton(a.get("note", a["id"]), callback_data=f"aeza_acc:{a['id']}")]
+          for a in accounts]
+    kb.append([InlineKeyboardButton("◀️ Aeza", callback_data="aeza_menu")])
+    await safe_edit_text(update.callback_query, context,
+                         "📋 <b>Аккаунты Aeza</b>" if accounts else "Аккаунтов пока нет.",
+                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aeza_account_view(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str, note: str = ""):
+    acc = aeza_account(acc_id)
+    if not acc:
+        await aeza_accounts_menu(update, context)
+        return
+    servers = [e for e in load_ip_pool() if (e.get("aeza") or {}).get("account") == acc_id]
+    lines = [f"🟪 <b>{escape(acc.get('note', acc_id))}</b>",
+             f"Ключ: {_aeza_mask(acc.get('key'))}",
+             f"Баланс: {_aeza_bal_text(acc_id)}",
+             f"Добавлен: {acc.get('added', '?')}",
+             "", f"Серверов в пуле: {len(servers)}"]
+    lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))}) — услуга {e['aeza'].get('service')}"
+              for e in servers]
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("🔍 Проверить", callback_data=f"aeza_acc_check:{acc_id}")],
+          [InlineKeyboardButton("🔑 Заменить ключ", callback_data=f"aeza_acc_rekey:{acc_id}"),
+           InlineKeyboardButton("🗑 Удалить", callback_data=f"aeza_acc_del:{acc_id}")],
+          [InlineKeyboardButton("◀️ Аккаунты", callback_data="aeza_accs")]]
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aeza_account_check(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str):
+    acc = aeza_account(acc_id)
+    if not acc:
+        await aeza_accounts_menu(update, context)
+        return
+    ok, me = await asyncio.to_thread(aeza_me, acc)
+    note = (f"✅ Ключ работает, баланс {aeza_eur(me.get('balance'))}." if ok
+            else f"🔴 Ошибка: <code>{escape(str(me))}</code>")
+    await aeza_account_view(update, context, acc_id, note)
+
+
+async def aeza_account_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, acc_id: str, confirmed: bool):
+    acc = aeza_account(acc_id)
+    if not acc:
+        await aeza_accounts_menu(update, context)
+        return
+    name = escape(acc.get("note", acc_id))
+    if not confirmed:
+        free, busy = _host_footprint("aeza", acc_id)
+        lines = [f"🗑 Удалить аккаунт Aeza <b>{name}</b> из бота?", ""]
+        if free:
+            lines.append("Будут удалены из «Авто IP» и «GOST серверов»:")
+            lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))})" for e in free]
+        if busy:
+            lines += ["", "⚠️ Останутся — на них сейчас сидят:"]
+            lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))}) — {escape(', '.join(w))}"
+                      for e, w in busy]
+        if not free and not busy:
+            lines.append("Серверов этого аккаунта в пуле нет.")
+        lines += ["", "В самой Aeza ничего не удаляется. API-ключ удалите в панели Aeza сами."]
+        await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Да, удалить", callback_data=f"aeza_acc_delyes:{acc_id}")],
+                [InlineKeyboardButton("◀️ Нет", callback_data=f"aeza_acc:{acc_id}")]]))
+        return
+    free, busy = aeza_account_purge(acc_id)
+    aeza_balance_cache.pop(acc_id, None)
+    note = f"🗑 Аккаунт {name} удалён из бота."
+    if free:
+        note += "\nУдалены из Авто IP и GOST: " + ", ".join(f"<code>{e['ip']}</code>" for e in free)
+    if busy:
+        note += "\n⚠️ Оставлены (в работе): " + ", ".join(f"<code>{e['ip']}</code>" for e, _ in busy)
+    await aeza_menu(update, context, note)
+
+
+async def aeza_sync_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not load_aeza_accounts():
+        await aeza_menu(update, context, "Аккаунтов нет — добавьте хотя бы один.")
+        return
+    await safe_edit_text(q, context, "🔄 Опрашиваю Aeza...")
+    services, errors = await asyncio.to_thread(aeza_fetch_all)
+    rep = aeza_apply_sync(services)
+    names = {a["id"]: a.get("note", a["id"]) for a in load_aeza_accounts()}
+    lines = ["🔄 <b>Сверка с Aeza</b>", f"Услуг в Aeza: {len(services)}", ""]
+    if rep["linked"]:
+        lines.append("🔗 <b>Привязаны:</b>")
+        lines += [f"  • <code>{ip}</code> ({escape(lb)})" for ip, lb in rep["linked"]]
+    if rep["moved"]:
+        lines.append("🔀 <b>IP изменился в Aeza — пул обновлён:</b>")
+        lines += [f"  • <code>{o}</code> → <code>{n}</code> ({escape(lb)})" for o, n, lb in rep["moved"]]
+    if rep["missing"]:
+        lines.append("❓ <b>Привязаны, но услуга не найдена в Aeza:</b>")
+        lines += [f"  • <code>{ip}</code> ({escape(lb)}) — услуга {escape(s)}" for ip, lb, s in rep["missing"]]
+    if rep["unpooled"]:
+        lines.append("➖ <b>Есть в Aeza, нет в пуле Авто IP</b> (добавьте их в GOST/Авто IP, затем сверьте снова):")
+        lines += [f"  • <code>{ip}</code> {escape(nm)} — {escape(names.get(acc, acc))}"
+                  for ip, nm, acc in rep["unpooled"]]
+    if errors:
+        lines.append("🔴 <b>Ошибки:</b>")
+        lines += [f"  • {escape(n)}: <code>{escape(str(t))}</code>" for n, t in errors]
+    if not any(rep.values()) and not errors:
+        lines.append("✅ Всё совпадает.")
+    lines.append(f"\nПривязано к Aeza: {sum(1 for e in load_ip_pool() if e.get('aeza'))}")
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML", reply_markup=_aeza_back_kb())
+
+
+async def aeza_swap_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = []
+    for e in load_ip_pool():
+        if e.get("aeza"):
+            busy = " ⏳" if _aeza_key(e["aeza"]) in aeza_swapping else ""
+            kb.append([InlineKeyboardButton(f"{e['ip']} ({e.get('label', '')}){busy}",
+                                            callback_data=f"aeza_sw:{e['ip']}")])
+    text = ("🔁 <b>Заменить IP через Aeza</b>\nВыберите сервер. Aeza заменит основной IP "
+            "(платно, по цене из панели), старый освободится." if kb else "Нет серверов, привязанных к Aeza.")
+    kb.append([InlineKeyboardButton("◀️ Aeza", callback_data="aeza_menu")])
+    await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def aeza_swap_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+    e = next((x for x in load_ip_pool() if x["ip"] == ip and x.get("aeza")), None)
+    if not e:
+        await aeza_swap_menu(update, context)
+        return
+    acc = aeza_account(e["aeza"].get("account"))
+    price = "?"
+    if acc:
+        ok, p = await asyncio.to_thread(aeza_change_price, acc, e["aeza"]["service"])
+        price = aeza_eur(p) if ok else f"не удалось узнать ({escape(str(p))})"
+    await safe_edit_text(update.callback_query, context,
+        f"🔁 Заменить IP <code>{ip}</code> ({escape(e.get('label', ''))})?\n\n"
+        f"Цена одной замены сейчас: <b>{price}</b> (лимит {aeza_eur(aeza_settings()['max_price'])}).\n"
+        f"Блок или шейпинг — старый IP попадёт в свой раздел чёрного списка. "
+        f"Роутеры на этом IP перейдут на новый вместе с ним.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(aws_swap_buttons(ip, "aeza_sw_")
+                                          + [[InlineKeyboardButton("◀️ Нет", callback_data="aeza_swap")]]))
+
+
+async def swap_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE, prov: str):
+    try:
+        with open(AWS_SWAP_LOG_FILE, encoding="utf-8") as f:
+            log = json.load(f)
+    except Exception:
+        log = []
+    log = [x for x in log if x.get("prov", "aws") == prov]
+    title = "Aeza" if prov == "aeza" else "AWS"
+    lines = [f"📜 <b>Журнал замен {title}</b> (последние 15)", ""]
+    for x in reversed(log[-15:]):
+        when = datetime.fromtimestamp(x.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M")
+        mark = "✅" if x.get("ok") else ("⏭" if x.get("skipped") else "⚠️")
+        why = AWS_REASONS.get(x.get("reason"), x.get("reason", ""))
+        tail = f"{x.get('new')}" if x.get("ok") else escape(x.get("error", ""))
+        cost = f" · {aeza_eur(x['cost'])}" if x.get("cost") else ""
+        lines.append(f"{mark} {when} {escape(x.get('label', ''))} · {x.get('old')} ({why}) → {tail} "
+                     f"· попыток {x.get('attempts', 0)}{cost}")
+    if not log:
+        lines.append("Пусто.")
+    back = _aeza_back_kb() if prov == "aeza" else _aws_back_kb()
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML", reply_markup=back)
 
 
 # =====================================================================
@@ -18867,7 +19831,7 @@ async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
     shaped = load_ip_groups().get(gid, {}).get("ip", "")
     new_ip = await _shp_swap_group_move(gid, reason_note)
     if shaped:
-        aws_swap_bg(shaped, "shaping")
+        host_swap_bg(shaped, "shaping")
     return new_ip
 
 
@@ -19281,7 +20245,7 @@ def _aip_ping_view(context) -> tuple:
         if st_:
             counts[st_] += 1
         icon = PING_ICON.get(st_, "⚪")
-        cloud = "☁️" if e.get("aws") else ""
+        cloud = "☁️" if (e.get("aws") or e.get("aeza")) else ""
         kb.append([InlineKeyboardButton(f"{icon} {e['ip']} ({e.get('label', '')}){cloud}",
                                         callback_data=f"aip_pgc:{e['ip']}")])
     bad = sum(1 for e in pool if cache.get(e["ip"]) in ("blocked", "front_down"))
@@ -19331,16 +20295,17 @@ async def aip_ping_card(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: 
              f"Состояние: <b>{PING_TEXT[st_]}</b>",
              "В работе: " + escape(", ".join(who)) if who else "Сейчас свободен (запасной)."]
     kb = []
-    if e.get("aws"):
-        lines.append("\n🔁 Замена поставит новый IP на этот же сервер. Блок или шейпинг — старый IP "
-                     "уйдёт в свой раздел чёрного списка.")
+    if e.get("aws") or e.get("aeza"):
+        lines.append("\n🔁 Замена поставит новый IP на этот же сервер"
+                     + (" (Aeza — платно)" if e.get("aeza") else "")
+                     + ". Блок или шейпинг — старый IP уйдёт в свой раздел чёрного списка.")
         kb += aws_swap_buttons(ip, "aip_pgw_")
     elif st_ == "blocked":
-        lines.append("\nСервер не на AWS — замените вручную: «🔄 Заменить IP» в меню Авто IP.")
+        lines.append("\nСервер не на хостинге с API — замените вручную: «🔄 Заменить IP» в меню Авто IP.")
     kb.append([InlineKeyboardButton("📡 Перепроверить", callback_data=f"aip_pg1:{ip}")])
     if st_ == "front_down":
         lines.append("\n⚠️ Сервер не отвечает — замена IP, скорее всего, не поможет: проблема с самим сервером.")
-        diag = await aws_diag_suffix(ip) if e.get("aws") else ""
+        diag = await host_diag_suffix(ip)
         if diag:
             lines.append(diag.strip())
     kb.append([InlineKeyboardButton("◀️ К пингу", callback_data="aip_pgl")])
@@ -19470,8 +20435,8 @@ async def auto_ip_remove_apply(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     label = escape(entry.get("label", ""))
     who = ip_in_use(ip)
-    if aws_is_swapping(ip):
-        who.append("идёт замена IP в AWS")
+    if host_is_swapping(ip):
+        who.append("идёт замена IP у хостинга")
     if who:
         await safe_edit_text(q, context,
             f"⛔ <code>{ip}</code> ({label}) сейчас в работе: <b>{escape(', '.join(who))}</b>.\n\n"
@@ -19489,6 +20454,8 @@ async def auto_ip_remove_apply(update: Update, context: ContextTypes.DEFAULT_TYP
         extra = ("\nЕсть запись в «GOST серверах» — удалить и её?" if in_gost else "")
         if entry.get("aws"):
             extra += "\n☁️ Сервер в AWS не удаляется."
+        if entry.get("aeza"):
+            extra += "\n☁️ Сервер в Aeza не удаляется."
         await safe_edit_text(q, context, f"🗑 Удалить <code>{ip}</code> ({label}) из пула?{extra}",
                              parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
@@ -20321,8 +21288,8 @@ async def gost_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: st
     label = escape(servers[ip].get("label", ""))
     in_pool = any(e["ip"] == ip for e in load_ip_pool())
     who = ip_in_use(ip) if in_pool else []
-    if in_pool and aws_is_swapping(ip):
-        who.append("идёт замена IP в AWS")
+    if in_pool and host_is_swapping(ip):
+        who.append("идёт замена IP у хостинга")
     if not mode:
         lines = [f"🗑️ Удалить <code>{ip}</code> ({label}) из «GOST серверов»?"]
         kb = []
@@ -23632,6 +24599,7 @@ def main():
     loop.create_task(shaping_watch(app))
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
+    loop.create_task(aeza_account_watch(app))
     loop.create_task(oui_updater(app))
     app.run_polling()
 
