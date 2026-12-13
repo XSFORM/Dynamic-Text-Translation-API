@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.7"
+BOT_VERSION = "HYBRID OVPN+RR v2.8"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7763,7 +7763,7 @@ def _auto_ip_text_and_kb() -> tuple:
         kb.append([InlineKeyboardButton("🏢📡 Сменить оба (общий IP)", callback_data='aip_switch_both')])
         kb.append([InlineKeyboardButton("🏷 Тег ISP", callback_data='aip_set_isp')])
     kb.append([InlineKeyboardButton("👥 Группы IP", callback_data='ipg_menu'),
-               InlineKeyboardButton("☁️ AWS", callback_data='aws_menu')])
+               InlineKeyboardButton("☁️ Хостинги", callback_data='host_menu')])
     kb.append([InlineKeyboardButton("\U0001f3e0 Меню", callback_data='home')])
     return "\n".join(lines), kb
 
@@ -9661,6 +9661,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'aip_compare':
         await auto_ip_compare(update, context)
     # --- AWS Lightsail ---
+    elif data == 'host_menu':
+        await host_menu(update, context)
+    elif data.startswith('host_soon:'):
+        name = dict((p, l) for p, l, _ in HOST_PROVIDERS).get(data.split(':', 1)[1], "Этот хостинг")
+        await host_menu(update, context, f"{name} — ещё в разработке.")
     elif data == 'aws_menu':
         await aws_menu(update, context)
     elif data == 'aws_install':
@@ -15191,7 +15196,7 @@ HELP_TEXT = f"""
   если она сидела на старом адресе.
 
 ═══════════════════════
-   ☁️ AWS LIGHTSAIL (Авто IP → ☁️ AWS)
+   ☁️ AWS LIGHTSAIL (Авто IP → ☁️ Хостинги → AWS)
 ═══════════════════════
 
 Заблокированный или шейпнутый IP фронта на
@@ -17163,7 +17168,7 @@ async def _aws_swap_and_notify(ip: str, reason: str, key: tuple):
     if not res["ok"]:
         aws_fail_until[key] = time.time() + AWS_FAIL_COOLDOWN_S
         text += ("\n\nАвтозамена этого сервера приостановлена на 3 ч. "
-                 "Заменить вручную: ☁️ AWS → 🔁 Заменить IP сервера.")
+                 "Заменить вручную: ☁️ Хостинги → AWS → 🔁 Заменить IP сервера.")
     if _aws_app is not None:
         try:
             await admin_notify(_aws_app.bot, ADMIN_ID, text, parse_mode="HTML")
@@ -17577,6 +17582,42 @@ async def aws_delete_server(ip: str) -> dict:
 
 # --- UI ---
 
+# Hosting providers shown in «☁️ Хостинги». Only AWS is wired up so far;
+# the others are placeholders until their stage is built.
+HOST_PROVIDERS = [
+    ("aws", "🟧 AWS Lightsail", "aws_menu"),
+    ("aeza", "🟪 Aeza", None),
+    ("azure", "🟦 Azure", None),
+    ("ovh", "🔷 OVH", None),
+]
+
+
+async def host_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    """«☁️ Хостинги» — entry point for every cloud provider with an API."""
+    q = update.callback_query
+    pool = load_ip_pool()
+    lines = ["☁️ <b>Хостинги</b>", ""]
+    if note:
+        lines += [note, ""]
+    lines.append("Серверы, которыми бот управляет через API хостинга:\n"
+                 "замена IP при блоке/шейпинге, создание и удаление.")
+    lines.append("")
+    kb = []
+    for pid, label, cb in HOST_PROVIDERS:
+        if pid == "aws":
+            n_acc = len(load_aws_accounts())
+            n_srv = sum(1 for e in pool if e.get("aws"))
+            auto = "🟢" if aws_settings().get("autoswap") else "🔴"
+            lines.append(f"{label}: аккаунтов <b>{n_acc}</b>, серверов <b>{n_srv}</b>, автозамена {auto}")
+        else:
+            lines.append(f"{label}: ⏳ в разработке")
+        kb.append([InlineKeyboardButton(label if cb else f"{label} ⏳",
+                                        callback_data=cb or f"host_soon:{pid}")])
+    kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
+    await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
 def _aws_back_kb(cb: str = "aws_menu", label: str = "◀️ AWS"):
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=cb)]])
 
@@ -17615,7 +17656,7 @@ async def aws_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     bl_total = sum(len(v) for v in _bl_load().values())
     kb.append([InlineKeyboardButton("🔄 Сверить с AWS", callback_data="aws_sync"),
                InlineKeyboardButton(f"🚫 Чёрный список ({bl_total})", callback_data="aws_bl")])
-    kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data="aip_menu")])
+    kb.append([InlineKeyboardButton("◀️ Хостинги", callback_data="host_menu")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
 
