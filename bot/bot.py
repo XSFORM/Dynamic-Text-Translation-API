@@ -55,6 +55,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx logs every request URL at INFO — and the Telegram URL carries the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # =====================================================================
@@ -7850,6 +7852,17 @@ async def _reply_kb_routers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 _REPLY_KB_MAP["🔐 OpenVPN"] = _reply_kb_openvpn
 _REPLY_KB_MAP["📡 Роутеры"] = _reply_kb_routers
+
+async def awaited_slash_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Text that Telegram took for a command (starts with "/") but that the
+    bot is waiting for as input — e.g. an AWS Secret Key like "/Ab3...".
+    Known commands (/start, /help, ...) are matched by their CommandHandlers
+    first and never get here."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if any(k.startswith('await_') for k in context.user_data):
+        await universal_text_handler(update, context)
+
 
 async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
@@ -24585,6 +24598,10 @@ def main():
     app.add_handler(CommandHandler("backup_restore", cmd_backup_restore))
     app.add_handler(CommandHandler("backup_restore_apply", cmd_backup_restore_apply))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, universal_text_handler))
+    # A typed secret can start with "/" (AWS Secret Keys, passwords) and then
+    # Telegram marks it as a command: it never reaches the handler above.
+    # Unknown "commands" that arrive while the bot waits for input go there too.
+    app.add_handler(MessageHandler(filters.TEXT & filters.COMMAND, awaited_slash_text_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     app.add_handler(CallbackQueryHandler(button_handler))
     loop = asyncio.new_event_loop()
