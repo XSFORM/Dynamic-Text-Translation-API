@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.9"
+BOT_VERSION = "HYBRID OVPN+RR v2.10"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -544,7 +544,7 @@ def ping_via_ssh(host: str, user: str, password: str, target: str) -> bool:
     return False
 
 
-def check_front_status(host: str, user: str, password: str) -> tuple:
+def check_front_status(host: str, user: str, password: str, port: int = 22) -> tuple:
     """Check front server with dual ping: TM probe + neutral IP.
     Returns: (status, detail)
       'ok'         — TM probe reachable → IP NOT blocked
@@ -555,7 +555,7 @@ def check_front_status(host: str, user: str, password: str) -> tuple:
         f"ping -c 5 -W 2 {AUTO_IP_TM_CHECK} >/dev/null 2>&1 && echo PROBE_OK || echo PROBE_FAIL; "
         f"ping -c 3 -W 2 {AUTO_IP_NET_CONTROL} >/dev/null 2>&1 && echo NET_OK || echo NET_FAIL"
     )
-    ok, out = ssh_exec(host, 22, user, password, cmd)
+    ok, out = ssh_exec(host, port, user, password, cmd)
     if not ok:
         return "front_down", out
     if "PROBE_OK" in out:
@@ -7313,6 +7313,7 @@ async def rr_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "dealers.json": DEALERS_FILE,
         "aeza_accounts.json": AEZA_ACCOUNTS_FILE,
         "aeza_settings.json": AEZA_SETTINGS_FILE,
+        "my_ips.json": MYIP_FILE,
     }
 
     tmp_path = None
@@ -7466,6 +7467,7 @@ def _kb_network():
         [InlineKeyboardButton("🔎 Проверить домены", callback_data='chk_dom_menu')],
         [InlineKeyboardButton("🔄 Авто IP", callback_data='aip_menu'),
          InlineKeyboardButton("🌐 Подсеть", callback_data='subnet_menu')],
+        [InlineKeyboardButton("📍 Мой IP", callback_data='myip_menu')],
         [InlineKeyboardButton("◀️ Главное меню", callback_data='home')],
     ])
 
@@ -8087,6 +8089,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aws_add_receive(update, context); return
     if context.user_data.get('await_aeza'):
         await aeza_receive(update, context); return
+    if context.user_data.get('await_myip'):
+        await myip_receive(update, context); return
     if context.user_data.get('await_aws_regions'):
         await aws_account_regions_receive(update, context); return
     if context.user_data.get('await_aws_rootpw'):
@@ -9685,6 +9689,29 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await host_menu(update, context, f"{name} — ещё в разработке.")
     elif data == 'aws_menu':
         await aws_menu(update, context)
+    # --- Мой IP ---
+    elif data == 'myip_menu':
+        await myip_menu(update, context)
+    elif data.startswith('myip_card:'):
+        await myip_card(update, context, data.split(':', 1)[1])
+    elif data == 'myip_checkall':
+        await myip_check_now(update, context)
+    elif data.startswith('myip_check:'):
+        await myip_check_now(update, context, data.split(':', 1)[1])
+    elif data == 'myip_toggle':
+        await myip_toggle(update, context)
+    elif data == 'myip_add':
+        await myip_input_start(update, context, "add")
+    elif data == 'myip_interval':
+        await myip_input_start(update, context, "interval")
+    elif data.startswith('myip_note:'):
+        await myip_input_start(update, context, "note", data.split(':', 1)[1])
+    elif data.startswith('myip_cred:'):
+        await myip_input_start(update, context, "cred", data.split(':', 1)[1])
+    elif data.startswith('myip_del:'):
+        await myip_delete(update, context, data.split(':', 1)[1], False)
+    elif data.startswith('myip_delyes:'):
+        await myip_delete(update, context, data.split(':', 1)[1], True)
     # --- Aeza ---
     elif data == 'aeza_menu':
         await aeza_menu(update, context)
@@ -13812,6 +13839,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "dealers.json": DEALERS_FILE,
                 "aeza_accounts.json": AEZA_ACCOUNTS_FILE,
                 "aeza_settings.json": AEZA_SETTINGS_FILE,
+                "my_ips.json": MYIP_FILE,
             }
             for arcname, dest_path in mapping.items():
                 src = os.path.join(restore_dir, arcname)
@@ -13819,7 +13847,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                     shutil.copy2(src, dest_path)
                     if arcname in ("aws_accounts.json", "aws_settings.json", "dealers.json",
-                                   "aeza_accounts.json", "aeza_settings.json"):
+                                   "aeza_accounts.json", "aeza_settings.json", "my_ips.json"):
                         os.chmod(dest_path, 0o600)   # AWS secret keys / root password
                     restored.append(arcname)
 
@@ -15358,6 +15386,32 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   останется, и каждый новый IP будет
   выглядеть заблокированным — сгорят все 20
   попыток.
+
+═══════════════════════
+   📍 МОЙ IP (Сеть → 📍 Мой IP)
+═══════════════════════
+
+Свои серверы (ERP, сайты и т.п.) — не
+попали ли в блок в ТМ. Бот заходит по SSH и
+делает ту же проверку, что у фронтов: пинг
+до сервера ТМ + контрольный пинг.
+
+➕ Добавить — одной строкой:
+  IP логин пароль заметка
+  (другой порт: IP:порт ...). Сообщение с
+  паролем бот сразу удаляет. Хранится в
+  my_ips.json (только root), входит в
+  зашифрованный бэкап RR.
+Состояния: 🟢 доступен · 🔴 блок в ТМ ·
+  ⚫ сервер недоступен (нет SSH/интернета) ·
+  🔑 неверный логин/пароль.
+⏱ Интервал — по умолчанию 15 мин. Если
+  результат изменился, бот перепроверяет
+  через минуту и шлёт уведомление, только
+  когда изменение подтвердилось: «🔴 Мой IP:
+  мой ERP — БЛОК», потом «🟢 снова доступен».
+Карточка сервера: 🔄 Проверить сейчас,
+  ✏️ Заметка, 🔑 Логин/пароль, 🗑 Удалить.
 
 ═══════════════════════
    🟪 AEZA (Авто IP → ☁️ Хостинги → Aeza)
@@ -19007,6 +19061,363 @@ async def swap_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE, prov
         lines.append("Пусто.")
     back = _aeza_back_kb() if prov == "aeza" else _aws_back_kb()
     await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML", reply_markup=back)
+
+
+# =====================================================================
+#  MY IP — watch of the operator's own servers (ERP, sites, ...)
+# =====================================================================
+# Each server: IP, SSH login/password, a note. Every N minutes the bot logs
+# in and runs check_front_status (TM probe + neutral control) — the same
+# test the fronts use. A new state is announced only after it repeats
+# MYIP_CONFIRM times in a row, so one lost ping does not raise an alarm.
+# MYIP_FILE holds passwords: 0600, inside the encrypted RR backup.
+MYIP_FILE = "/root/monitor_bot/my_ips.json"
+MYIP_CONFIRM = 2
+MYIP_PARALLEL = 6
+MYIP_STATES = {
+    "ok": ("🟢", "доступен из ТМ"),
+    "blocked": ("🔴", "БЛОК в ТМ"),
+    "down": ("⚫", "сервер недоступен (нет SSH или интернета)"),
+    "auth": ("🔑", "не пускает по SSH — неверный логин/пароль"),
+    None: ("⚪", "ещё не проверялся"),
+}
+_myip_lock = None
+
+
+def myip_load() -> dict:
+    try:
+        with open(MYIP_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d.setdefault("interval", 15)        # minutes
+    d.setdefault("enabled", True)
+    d.setdefault("items", [])
+    return d
+
+
+def myip_save(d: dict):
+    atomic_write(MYIP_FILE, json.dumps(d, ensure_ascii=False), mode=0o600)
+
+
+def myip_parse_add(text: str):
+    """'IP[:port] login password note...' -> dict or error string."""
+    parts = text.split()
+    if len(parts) < 4:
+        return "Нужно 4 части: IP логин пароль заметка"
+    host, port = parts[0], 22
+    if ":" in host:
+        host, _, p = host.partition(":")
+        if not p.isdigit() or not 0 < int(p) < 65536:
+            return "Неверный порт"
+        port = int(p)
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host) or any(int(x) > 255 for x in host.split(".")):
+        return "Неверный IP"
+    note = " ".join(parts[3:])[:60]
+    return {"ip": host, "port": port, "user": parts[1], "pass": parts[2], "note": note,
+            "state": None, "since": 0, "last": 0, "pending": None, "pend_n": 0}
+
+
+def myip_classify(status: str, detail: str) -> str:
+    if status == "ok":
+        return "ok"
+    if status == "blocked":
+        return "blocked"
+    if "авторизации" in (detail or ""):
+        return "auth"
+    return "down"
+
+
+def myip_check_one(it: dict) -> str:
+    """Blocking: one check -> 'ok' | 'blocked' | 'down' | 'auth'."""
+    status, detail = check_front_status(it["ip"], it.get("user", "root"), it.get("pass", ""),
+                                        int(it.get("port") or 22))
+    return myip_classify(status, detail)
+
+
+def myip_step(it: dict, new: str, now: float = None) -> bool:
+    """Feed one result into an item. Returns True when the confirmed state
+    changed and a notification is due (a first confirmed 'ok' is silent)."""
+    now = now or time.time()
+    it["last"] = int(now)
+    if new == it.get("state"):
+        it["pending"], it["pend_n"] = None, 0
+        return False
+    if new == it.get("pending"):
+        it["pend_n"] = it.get("pend_n", 0) + 1
+    else:
+        it["pending"], it["pend_n"] = new, 1
+    if it["pend_n"] < MYIP_CONFIRM:
+        return False
+    old = it.get("state")
+    it["state"], it["since"] = new, int(now)
+    it["pending"], it["pend_n"] = None, 0
+    return not (old is None and new == "ok")
+
+
+def myip_alert_text(it: dict) -> str:
+    icon, text = MYIP_STATES.get(it["state"], MYIP_STATES[None])
+    note = escape(it.get("note", ""))
+    if it["state"] == "ok":
+        return f"🟢 <b>Мой IP: {note}</b>\n<code>{it['ip']}</code> снова доступен из ТМ."
+    return f"{icon} <b>Мой IP: {note} — {text}</b>\n<code>{it['ip']}</code>"
+
+
+async def myip_run_checks(only_ip=None) -> list:
+    """only_ip: None = all, a str = one IP, a set = those IPs. Check in parallel, update the file, return
+    [(item, changed)] for the checked ones."""
+    global _myip_lock
+    if _myip_lock is None:
+        _myip_lock = asyncio.Lock()
+    async with _myip_lock:
+        d = myip_load()
+        todo = [it for it in d["items"] if only_ip is None or it["ip"] == only_ip
+                or (isinstance(only_ip, (set, frozenset)) and it["ip"] in only_ip)]
+        sem = asyncio.Semaphore(MYIP_PARALLEL)
+
+        async def one(it):
+            async with sem:
+                try:
+                    return await asyncio.to_thread(myip_check_one, it)
+                except Exception:
+                    return "down"
+        results = await asyncio.gather(*(one(it) for it in todo))
+        out = []
+        cur = myip_load()           # items may have been edited meanwhile
+        by_ip = {x["ip"]: x for x in cur["items"]}
+        for it, new in zip(todo, results):
+            x = by_ip.get(it["ip"])
+            if x is None:
+                continue
+            x["last_raw"] = new
+            out.append((x, myip_step(x, new)))
+        myip_save(cur)
+        return out
+
+
+MYIP_RECHECK_S = 60      # a changed result is re-checked after a minute, not a full interval
+
+
+async def myip_monitor(app):
+    await asyncio.sleep(90)
+    while True:
+        d = myip_load()
+        if d["enabled"] and d["items"]:
+            try:
+                res, tries = await myip_run_checks(), 0
+                while True:
+                    for it, changed in res:
+                        if changed:
+                            await admin_notify(app.bot, ADMIN_ID, myip_alert_text(it), parse_mode="HTML")
+                    pending = {it["ip"] for it, _c in res if it.get("pending")}
+                    if not pending or tries >= MYIP_CONFIRM:
+                        break
+                    tries += 1
+                    await asyncio.sleep(MYIP_RECHECK_S)
+                    res = await myip_run_checks(pending)
+            except Exception as ex:
+                logger.warning("myip_monitor: %s", ex)
+        await asyncio.sleep(max(5, int(d.get("interval") or 15)) * 60)
+
+
+# --- UI ---
+
+def _myip_ago(ts: int) -> str:
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(ts, TM_TZ).strftime("%d.%m %H:%M")
+
+
+def _myip_back_kb(cb: str = "myip_menu", label: str = "◀️ Мой IP"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=cb)]])
+
+
+async def myip_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    d = myip_load()
+    lines = ["📍 <b>Мой IP</b> — мои серверы: не попали ли в блок в ТМ", ""]
+    if note:
+        lines += [note, ""]
+    lines.append(f"Проверка каждые <b>{d['interval']} мин</b>: "
+                 f"{'🟢 включена' if d['enabled'] else '🔴 выключена'}")
+    lines.append("")
+    kb = []
+    for it in d["items"]:
+        icon, text = MYIP_STATES.get(it.get("state"), MYIP_STATES[None])
+        since = f" с {_myip_ago(it['since'])}" if it.get("since") else ""
+        lines.append(f"{icon} <code>{it['ip']}</code> — {escape(it.get('note', ''))}\n     {text}{since}")
+        kb.append([InlineKeyboardButton(f"{icon} {it.get('note', '')} · {it['ip']}",
+                                        callback_data=f"myip_card:{it['ip']}")])
+    if not d["items"]:
+        lines.append("Список пуст — добавьте сервер.")
+    kb.append([InlineKeyboardButton("➕ Добавить", callback_data="myip_add"),
+               InlineKeyboardButton("🔄 Проверить все", callback_data="myip_checkall")])
+    kb.append([InlineKeyboardButton(f"⏱ Интервал {d['interval']} мин", callback_data="myip_interval"),
+               InlineKeyboardButton("🔴 Выключить" if d["enabled"] else "🟢 Включить",
+                                    callback_data="myip_toggle")])
+    kb.append([InlineKeyboardButton("◀️ Сеть", callback_data="menu_network")])
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def myip_card(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str, note: str = ""):
+    it = next((x for x in myip_load()["items"] if x["ip"] == ip), None)
+    if not it:
+        await myip_menu(update, context, "Такого IP уже нет.")
+        return
+    icon, text = MYIP_STATES.get(it.get("state"), MYIP_STATES[None])
+    lines = [f"{icon} <b>{escape(it.get('note', ''))}</b>",
+             f"IP: <code>{it['ip']}</code>" + (f" порт {it['port']}" if it.get("port", 22) != 22 else ""),
+             f"Логин: <code>{escape(it.get('user', ''))}</code> · пароль: ••••",
+             f"Состояние: <b>{text}</b>" + (f" с {_myip_ago(it['since'])}" if it.get("since") else ""),
+             f"Последняя проверка: {_myip_ago(it.get('last'))}"]
+    if it.get("pending"):
+        p_icon, p_text = MYIP_STATES.get(it["pending"], MYIP_STATES[None])
+        lines.append(f"⏳ Последняя проверка показала: {p_icon} {p_text} — жду подтверждения")
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("🔄 Проверить сейчас", callback_data=f"myip_check:{ip}")],
+          [InlineKeyboardButton("✏️ Заметка", callback_data=f"myip_note:{ip}"),
+           InlineKeyboardButton("🔑 Логин/пароль", callback_data=f"myip_cred:{ip}")],
+          [InlineKeyboardButton("🗑 Удалить", callback_data=f"myip_del:{ip}")],
+          [InlineKeyboardButton("◀️ Мой IP", callback_data="myip_menu")]]
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def myip_check_now(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str = None):
+    q = update.callback_query
+    await safe_edit_text(q, context, "🔄 Проверяю..." if ip else "🔄 Проверяю все серверы...")
+    res = await myip_run_checks(ip)
+    for it, changed in res:
+        if changed:
+            await admin_notify(context.bot, ADMIN_ID, myip_alert_text(it), parse_mode="HTML")
+    if ip:
+        raw = res[0][0].get("last_raw") if res else None
+        icon, text = MYIP_STATES.get(raw, MYIP_STATES[None])
+        await myip_card(update, context, ip, f"Только что: {icon} {text}")
+    else:
+        await myip_menu(update, context, f"Проверено: {len(res)}")
+
+
+async def myip_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = myip_load()
+    d["enabled"] = not d["enabled"]
+    myip_save(d)
+    await myip_menu(update, context, "🟢 Проверка включена." if d["enabled"] else "🔴 Проверка выключена.")
+
+
+async def myip_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str, confirmed: bool):
+    d = myip_load()
+    it = next((x for x in d["items"] if x["ip"] == ip), None)
+    if not it:
+        await myip_menu(update, context)
+        return
+    if not confirmed:
+        await safe_edit_text(update.callback_query, context,
+            f"🗑 Удалить <code>{ip}</code> ({escape(it.get('note', ''))}) из «Мой IP»?\n"
+            f"Сам сервер не трогается — бот просто перестанет его проверять.",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Да, удалить", callback_data=f"myip_delyes:{ip}")],
+                [InlineKeyboardButton("◀️ Нет", callback_data=f"myip_card:{ip}")]]))
+        return
+    d["items"] = [x for x in d["items"] if x["ip"] != ip]
+    myip_save(d)
+    await myip_menu(update, context, f"🗑 <code>{ip}</code> удалён.")
+
+
+MYIP_PROMPTS = {
+    "add": ("➕ <b>Новый сервер</b>\n\nОдной строкой: <code>IP логин пароль заметка</code>\n"
+            "Например: <code>1.2.3.4 root MyPass мой ERP</code>\n"
+            "Другой порт SSH: <code>1.2.3.4:2222 root MyPass мой ERP</code>\n\n"
+            "Сообщение с паролем бот сразу удалит."),
+    "note": "✏️ Новая заметка для <code>{ip}</code>:",
+    "cred": "🔑 Новые логин и пароль для <code>{ip}</code> через пробел:\n<code>root НовыйПароль</code>\n"
+            "Сообщение бот сразу удалит.",
+    "interval": "⏱ Как часто проверять, в минутах (5–180):",
+}
+
+
+async def myip_input_start(update: Update, context: ContextTypes.DEFAULT_TYPE, what: str, ip: str = ""):
+    _clear_awaits(context)
+    context.user_data['await_myip'] = {"what": what, "ip": ip}
+    back = f"myip_card:{ip}" if ip else "myip_menu"
+    await safe_edit_text(update.callback_query, context, MYIP_PROMPTS[what].format(ip=ip),
+                         parse_mode="HTML", reply_markup=_myip_back_kb(back, "❌ Отмена"))
+
+
+async def myip_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = context.user_data.get('await_myip') or {}
+    what, ip = st.get("what"), st.get("ip", "")
+    text = (update.message.text or "").strip()
+    back = f"myip_card:{ip}" if ip else "myip_menu"
+    cancel = _myip_back_kb(back, "❌ Отмена")
+    if what in ("add", "cred"):      # carries a password
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+    d = myip_load()
+
+    if what == "interval":
+        if not text.isdigit() or not 5 <= int(text) <= 180:
+            await update.message.reply_text("Число от 5 до 180. Ещё раз:", reply_markup=cancel)
+            return
+        context.user_data.pop('await_myip', None)
+        d["interval"] = int(text)
+        myip_save(d)
+        await update.message.reply_text(f"✅ Интервал: {text} мин (со следующего круга).",
+                                        reply_markup=_myip_back_kb())
+        return
+
+    if what == "add":
+        it = myip_parse_add(text)
+        if isinstance(it, str):
+            await update.message.reply_text(f"{it}. Сообщение удалено. Ещё раз:", reply_markup=cancel)
+            return
+        if any(x["ip"] == it["ip"] for x in d["items"]):
+            await update.message.reply_text("Этот IP уже в списке. Сообщение удалено.", reply_markup=cancel)
+            return
+        context.user_data.pop('await_myip', None)
+        d["items"].append(it)
+        myip_save(d)
+        msg = await update.message.reply_text(
+            f"Сообщение удалено. ✅ <code>{it['ip']}</code> ({escape(it['note'])}) добавлен.\n🔄 Проверяю...",
+            parse_mode="HTML")
+        res = await myip_run_checks(it["ip"])
+        raw = res[0][0].get("last_raw") if res else None
+        icon, txt = MYIP_STATES.get(raw, MYIP_STATES[None])
+        await msg.edit_text(
+            f"✅ <code>{it['ip']}</code> ({escape(it['note'])}) добавлен.\nПервая проверка: {icon} {txt}",
+            parse_mode="HTML", reply_markup=_myip_back_kb())
+        return
+
+    it = next((x for x in d["items"] if x["ip"] == ip), None)
+    if not it:
+        context.user_data.pop('await_myip', None)
+        await update.message.reply_text("Такого IP уже нет.", reply_markup=_myip_back_kb())
+        return
+    if what == "note":
+        if not text or len(text) > 60:
+            await update.message.reply_text("Заметка 1–60 символов. Ещё раз:", reply_markup=cancel)
+            return
+        it["note"] = text
+    elif what == "cred":
+        parts = text.split()
+        if len(parts) != 2:
+            await update.message.reply_text("Нужно: логин пароль. Сообщение удалено. Ещё раз:",
+                                            reply_markup=cancel)
+            return
+        it["user"], it["pass"] = parts
+        it["pending"], it["pend_n"] = None, 0
+    else:
+        context.user_data.pop('await_myip', None)
+        return
+    context.user_data.pop('await_myip', None)
+    myip_save(d)
+    await update.message.reply_text("✅ Сохранено." + (" Сообщение удалено." if what == "cred" else ""),
+                                    reply_markup=_myip_back_kb(f"myip_card:{ip}", "◀️ К серверу"))
 
 
 # =====================================================================
@@ -24617,6 +25028,7 @@ def main():
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
     loop.create_task(aeza_account_watch(app))
+    loop.create_task(myip_monitor(app))
     loop.create_task(oui_updater(app))
     app.run_polling()
 
