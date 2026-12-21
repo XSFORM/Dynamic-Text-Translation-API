@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.10"
+BOT_VERSION = "HYBRID OVPN+RR v2.11"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -15263,8 +15263,11 @@ HELP_TEXT = f"""
   провайдера. Ниже 1.5 Мбит/с при свободном CPU
   два раза подряд = шейпинг → уведомление с
   кнопкой «Сменить IP группы на запасной».
-  Автозамена IP групп — отдельный переключатель
-  (по умолчанию выкл). Каждое срабатывание
+  Автозамена IP — отдельный переключатель
+  (по умолчанию выкл): группа или провайдер
+  (АГТС / Телеком) сразу переходит на рабочий
+  запасной, а шейпнутый IP меняется у хостинга
+  (AWS / Aeza) и попадает в список шейпинга. Каждое срабатывание
   пишется в журнал: сколько IP прожил, сколько
   трафика прошло, сколько роутеров.
 
@@ -20281,6 +20284,40 @@ async def _shp_swap_group_move(gid: str, reason_note: str = "") -> str:
     return ""
 
 
+async def _shp_swap_isp(isp: str, reason_note: str = "") -> str:
+    """Shaped ISP IP: move the ISP to a working spare (same order Auto IP
+    uses on a block: rotation after the current IP, shared IPs first, never
+    an IP a group or a swap holds), then give the shaped address a new IP on
+    its hosting in the background. Returns the new IP or ''. No spare: the
+    ISP stays and follows the new address in place once the swap is done."""
+    shaped = _get_current_isp_ip(isp)
+    if not shaped:
+        return ""
+    new_ip = await _shp_swap_isp_move(isp, shaped, reason_note)
+    host_swap_bg(shaped, "shaping")
+    return new_ip
+
+
+async def _shp_swap_isp_move(isp: str, shaped: str, reason_note: str = "") -> str:
+    pool = load_ip_pool()
+    g_ips = group_ips()
+    isp_pool = [e for e in _pool_for_isp(pool, isp) if e["ip"] not in g_ips or e["ip"] == shaped]
+    idx = next((i for i, e in enumerate(isp_pool) if e["ip"] == shaped), -1)
+    ordered = _prefer_shared(isp_pool[idx + 1:] + isp_pool[:max(idx, 0)], isp)
+    for e in ordered:
+        if e["ip"] == shaped or host_is_swapping(e["ip"]):
+            continue
+        ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
+                                     e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok:
+            _apply_isp_ip(isp, e["ip"])
+            auto_ip_fail_count[isp] = 0
+            auto_ip_down_count[isp] = 0
+            rr_append_history(f"SHAPING-{isp.upper()}: {shaped} -> {e['ip']} {reason_note}".strip())
+            return e["ip"]
+    return ""
+
+
 async def shaping_watch(app):
     await asyncio.sleep(240)
     while True:
@@ -20346,8 +20383,12 @@ async def _shp_pass(app, st: dict):
         pr = ", ".join(f"{c} {m} Мбит/с" + (f" (CPU {u}%)" if u is not None else "") for c, m, u in probes)
         action = "уведомление"
         new_ip = ""
+        isp_key = key[4:] if key.startswith("isp:") else ""
         if gid and st.get("auto_replace"):
             new_ip = await _shp_swap_group(gid, "(шейпинг)")
+            action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
+        elif isp_key in ISP_LIST and st.get("auto_replace"):
+            new_ip = await _shp_swap_isp(isp_key, "(шейпинг)")
             action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
         _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
                       "traffic_gb": round(traffic, 2), "routers": len(members),
@@ -20361,7 +20402,15 @@ async def _shp_pass(app, st: dict):
                 f"роутеров: {len(members)}")
         kb = []
         if new_ip:
-            text += f"\n\n🔄 Группа переведена на <code>{new_ip}</code>, роутеры подхватят за 5 минут."
+            who = "Группа переведена" if gid else "Провайдер переведён"
+            text += f"\n\n🔄 {who} на <code>{new_ip}</code>, роутеры подхватят за 5 минут."
+            if host_is_swapping(ip):
+                text += f"\n☁️ Шейпнутый <code>{ip}</code> меняется у хостинга — станет свежим запасным."
+        elif isp_key and st.get("auto_replace"):
+            text += ("\n\n⚠️ Свободного рабочего IP для провайдера нет."
+                     + (" Шейпнутый IP меняется у хостинга — провайдер перейдёт на новый адрес сам."
+                        if host_is_swapping(ip) else ""))
+            kb.append([InlineKeyboardButton("🔄 Авто IP", callback_data="aip_menu")])
         elif gid:
             if st.get("auto_replace"):
                 text += "\n\n⚠️ Свободного рабочего IP для замены нет — добавьте IP «Для групп»."
@@ -20385,7 +20434,7 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
              f"роутера каждой группы и каждого провайдера. Ниже {st['threshold']} Мбит/с "
              f"при свободном CPU два раза подряд = шейпинг.\n",
              f"Наблюдение: <b>{'вкл' if st['enabled'] else 'выкл'}</b> · "
-             f"автозамена IP групп: <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
+             f"автозамена IP (группы и провайдеры): <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
              "<b>Последние замеры:</b>"]
     now = time.time()
     off = set(st.get("off", []))
@@ -20405,7 +20454,7 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [
         [InlineKeyboardButton(f"{'🔔' if st['enabled'] else '🔕'} Наблюдение: {'вкл' if st['enabled'] else 'выкл'}",
                               callback_data="shp_toggle")],
-        [InlineKeyboardButton(f"🔄 Автозамена IP групп: {'вкл' if st['auto_replace'] else 'выкл'}",
+        [InlineKeyboardButton(f"🔄 Автозамена IP: {'вкл' if st['auto_replace'] else 'выкл'}",
                               callback_data="shp_auto")],
         [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int")],
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
