@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.11"
+BOT_VERSION = "HYBRID OVPN+RR v2.12"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20050,27 +20050,52 @@ async def ipg_push_all(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: 
                          reply_markup=InlineKeyboardMarkup(kb))
 
 
+IPG_POOL_CAT = {"grp": "запас групп", "all": "АГТС+Телеком", "agts": "АГТС", "telekom": "Телеком"}
+
+
+def _ipg_ip_choices(gid: str) -> list:
+    """Pool IPs for the group IP picker: [(ip, button_text, free)], free
+    spares first («Запас для групп» before the rest), then the busy ones."""
+    groups = load_ip_groups()
+    cur = (groups.get(gid) or {}).get("ip")
+    rows = []
+    for e in load_ip_pool():
+        ip = e["ip"]
+        label = e.get("label", "")
+        who = [w for w in ip_in_use(ip) if w != f"группа {groups.get(gid, {}).get('name', gid)}"]
+        if ip == cur:
+            text, free, rank = f"◀️ {ip} · {label} · сейчас у этой группы", False, 3
+        elif host_is_swapping(ip):
+            text, free, rank = f"⏳ {ip} · {label} · идёт замена IP", False, 4
+        elif who:
+            text, free, rank = f"🔒 {ip} · {label} · {', '.join(who)}", False, 2
+        else:
+            cat = e.get("isp", "all")
+            text, free, rank = f"🟢 {ip} · {label} · свободен ({IPG_POOL_CAT.get(cat, cat)})", True, \
+                (0 if cat == "grp" else 1)
+        rows.append((rank, ip, text, free))
+    rows.sort(key=lambda r: r[0])        # stable: pool order inside each kind
+    return [(ip, text, free) for _r, ip, text, free in rows]
+
+
 async def ipg_ip_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
     q = update.callback_query
     g = load_ip_groups().get(gid)
     if not g:
         await safe_edit_text(q, context, "Группа не найдена."); return
-    used = {og.get("ip"): og.get("name", ogid) for ogid, og in load_ip_groups().items()
-            if og.get("ip") and ogid != gid}
-    kb = []
-    for e in load_ip_pool():
-        ip = e["ip"]
-        mark = " ◀️" if ip == g.get("ip") else (f" [{used[ip]}]" if ip in used else "")
-        kb.append([InlineKeyboardButton(f"{ip} ({e.get('label', '')}){mark}",
-                                        callback_data=f"ipg_ipset:{gid}:{ip}")])
+    choices = _ipg_ip_choices(gid)
+    kb = [[InlineKeyboardButton(text, callback_data=f"ipg_ipset:{gid}:{ip}")] for ip, text, _f in choices]
     kb.append([InlineKeyboardButton("✏️ Ввести IP вручную", callback_data=f'ipg_iptype:{gid}')])
     kb.append([InlineKeyboardButton("◀️ Назад", callback_data=f'ipg_view:{gid}')])
+    n_free = sum(1 for _ip, _t, f in choices if f)
     await safe_edit_text(q, context,
         f"🌐 <b>IP для группы {escape(g.get('name', gid))}</b>\n"
         f"Сейчас: <code>{escape(g.get('ip') or 'не задан')}</code>\n\n"
-        f"Выберите из пула Авто IP или введите вручную. [в скобках] — IP уже у "
-        f"другой группы: лучше не ставить один IP двум группам, иначе на нём "
-        f"снова соберётся много роутеров.",
+        f"🟢 свободен — никто на нём не сидит (в скобках — категория в Авто IP)\n"
+        f"🔒 занят — указано кем: провайдер, общий IP или группа\n"
+        f"⏳ сейчас меняется у хостинга\n\n"
+        f"Свободных: <b>{n_free}</b>. Лучше брать 🟢 «запас групп»: один IP на две "
+        f"группы или на группу и провайдера — снова много роутеров на одном IP.",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
