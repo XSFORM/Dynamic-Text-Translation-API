@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.14"
+BOT_VERSION = "HYBRID OVPN+RR v2.15"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9867,6 +9867,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await shp_pick(update, context)
     elif data == 'shp_log':
         await shp_log_view(update, context)
+    elif data.startswith('shp_log:'):
+        try:
+            await shp_log_view(update, context, int(data.split(':', 1)[1]))
+        except ValueError:
+            await shp_log_view(update, context)
+    elif data == 'shp_logf':
+        await shp_log_file(update, context)
     elif data.startswith('shp_swap:'):
         gid = data[len('shp_swap:'):]
         await safe_edit_text(q, context, "🔄 Ищу свободный рабочий IP для группы…")
@@ -15272,7 +15279,10 @@ HELP_TEXT = f"""
   запасной, а шейпнутый IP меняется у хостинга
   (AWS / Aeza) и попадает в список шейпинга. Каждое срабатывание
   пишется в журнал: сколько IP прожил, сколько
-  трафика прошло, сколько роутеров.
+  трафика прошло, сколько роутеров. Хранится
+  1000 записей, листается по 15; «📄 Весь
+  журнал файлом» — сводка по каждой группе
+  (сколько раз, сколько жили IP) и все записи.
 
   GOST серверы и пул Авто IP синхронизируются:
   IP из пула сами появляются в GOST, «Заменить
@@ -20179,6 +20189,8 @@ SHAPING_PROBE_MBPS = 8      # enough to tell 0.7 from 5+, ~6 MB per probe
 SHAPING_PROBE_S = 4
 SHAPING_PROBE_WARMUP = 2
 SHAPING_INTERVALS = (10, 20, 30, 60)
+SHAPING_LOG_KEEP = 1000     # journal entries kept (a wave can add 20+ a day)
+SHAPING_LOG_PAGE = 15
 # One fast router used to clear the whole IP — and a router on a different
 # line (Chaka_ofis_11: 5.9 Мбит/с while the rest of TK1 sat at 0.6) is also
 # the idlest one, so it was probed first every time and the group's shaping
@@ -20226,7 +20238,7 @@ def _shp_log_add(entry: dict):
     except Exception:
         log = []
     log.append(entry)
-    atomic_write(SHAPING_LOG_FILE, json.dumps(log[-200:], ensure_ascii=False))
+    atomic_write(SHAPING_LOG_FILE, json.dumps(log[-SHAPING_LOG_KEEP:], ensure_ascii=False))
 
 
 def _shp_targets() -> list:
@@ -20531,23 +20543,74 @@ async def shp_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def shp_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
+def _shp_log_read() -> list:
     try:
         with open(SHAPING_LOG_FILE, encoding="utf-8") as f:
             log = json.load(f)
+        return log if isinstance(log, list) else []
     except Exception:
-        log = []
-    lines = ["📜 <b>Журнал шейпинга</b> (последние 15)\n"]
+        return []
+
+
+def _shp_log_line(e: dict, html: bool = True) -> str:
+    t = datetime.fromtimestamp(e.get("ts", 0), TM_TZ).strftime("%d.%m %H:%M")
+    title, ip, action = e.get("title", ""), e.get("ip", ""), e.get("action", "")
+    body = (f"прожил {_fmt_age(e.get('age_s', 0))}, трафик {e.get('traffic_gb', 0)} ГБ, "
+            f"роутеров {e.get('routers', '?')} → ")
+    if html:
+        return f"<b>{t}</b> {escape(title)} · <code>{ip}</code>\n  {body}{escape(action)}"
+    return f"{t}  {title} · {ip}\n    {body}{action}"
+
+
+async def shp_log_view(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    """Newest first, SHAPING_LOG_PAGE per page; the whole journal as a file."""
+    q = update.callback_query
+    log = list(reversed(_shp_log_read()))
+    pages = max(1, -(-len(log) // SHAPING_LOG_PAGE))
+    page = min(max(0, page), pages - 1)
+    chunk = log[page * SHAPING_LOG_PAGE:(page + 1) * SHAPING_LOG_PAGE]
+    lines = [f"📜 <b>Журнал шейпинга</b> · всего {len(log)} · стр. {page + 1}/{pages}\n"]
     if not log:
         lines.append("<i>Срабатываний пока не было.</i>")
-    for e in reversed(log[-15:]):
-        t = datetime.fromtimestamp(e["ts"], TM_TZ).strftime("%d.%m %H:%M")
-        lines.append(f"<b>{t}</b> {escape(e.get('title', ''))} · <code>{e.get('ip')}</code>\n"
-                     f"  прожил {_fmt_age(e.get('age_s', 0))}, трафик {e.get('traffic_gb', 0)} ГБ, "
-                     f"роутеров {e.get('routers', '?')} → {escape(e.get('action', ''))}")
+    lines += [_shp_log_line(e) for e in chunk]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Новее", callback_data=f"shp_log:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Старее ▶️", callback_data=f"shp_log:{page + 1}"))
+    kb = [nav] if nav else []
+    if log:
+        kb.append([InlineKeyboardButton("📄 Весь журнал файлом", callback_data="shp_logf")])
+    kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")]]))
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+def shp_log_text() -> str:
+    """Plain-text journal: summary per group/ISP, then every entry, newest first."""
+    log = _shp_log_read()
+    out = [f"Журнал шейпинга — {len(log)} записей, "
+           f"выгружен {datetime.now(TM_TZ).strftime('%d.%m.%Y %H:%M')}", ""]
+    by = {}
+    for e in log:
+        by.setdefault(e.get("title", "?"), []).append(e)
+    out.append("СВОДКА: срабатываний · сколько жил IP (медиана / мин / макс) · роутеров")
+    for title, es in sorted(by.items(), key=lambda kv: -len(kv[1])):
+        ages = sorted(x.get("age_s", 0) for x in es)
+        med = ages[len(ages) // 2]
+        out.append(f"  {title}: {len(es)} · {_fmt_age(med)} / {_fmt_age(ages[0])} / {_fmt_age(ages[-1])}"
+                   f" · {es[-1].get('routers', '?')}")
+    out += ["", "ВСЕ ЗАПИСИ (новые сверху):"]
+    out += [_shp_log_line(e, html=False) for e in reversed(log)]
+    return "\n".join(out) + "\n"
+
+
+async def shp_log_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    data = shp_log_text().encode("utf-8")
+    fname = f"shaping_log_{datetime.now(TM_TZ).strftime('%Y%m%d_%H%M')}.txt"
+    await context.bot.send_document(chat_id=q.message.chat_id, document=InputFile(data, filename=fname),
+                                    filename=fname, caption="📄 Журнал шейпинга: сводка по группам и все записи")
 
 
 async def auto_ip_switch_both(update: Update, context: ContextTypes.DEFAULT_TYPE):
