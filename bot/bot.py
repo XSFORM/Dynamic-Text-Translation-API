@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.12"
+BOT_VERSION = "HYBRID OVPN+RR v2.13"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -15258,10 +15258,13 @@ HELP_TEXT = f"""
   (нужны SSH-доступы для проверки).
 
   🐌 Шейпинг (Группы IP → «Шейпинг»): раз в
-  20/30/60 мин лёгкий UDP-замер (~6 МБ) самого
-  свободного роутера каждой группы и каждого
-  провайдера. Ниже 1.5 Мбит/с при свободном CPU
-  два раза подряд = шейпинг → уведомление с
+  20/30/60 мин лёгкий UDP-замер (~6 МБ) 2–4
+  роутеров каждой группы и каждого провайдера
+  (сначала самые свободные). Роутеры голосуют:
+  двое «медленно» (ниже 1.5 Мбит/с при
+  свободном CPU) или «быстро» решают; поровну —
+  считается шейпингом. Шейпинг два прохода
+  подряд = шейпинг → уведомление с
   кнопкой «Сменить IP группы на запасной».
   Автозамена IP — отдельный переключатель
   (по умолчанию выкл): группа или провайдер
@@ -20176,6 +20179,21 @@ SHAPING_PROBE_MBPS = 8      # enough to tell 0.7 from 5+, ~6 MB per probe
 SHAPING_PROBE_S = 4
 SHAPING_PROBE_WARMUP = 2
 SHAPING_INTERVALS = (20, 30, 60)
+# One fast router used to clear the whole IP — and a router on a different
+# line (Chaka_ofis_11: 5.9 Мбит/с while the rest of TK1 sat at 0.6) is also
+# the idlest one, so it was probed first every time and the group's shaping
+# was never noticed. Now the routers vote: up to SHAPING_MAX_PROBES probes,
+# SHAPING_VOTES of one kind decide; a tie counts as shaped (a false alarm
+# costs one IP, a miss costs the clients a day).
+SHAPING_VOTES = 2
+SHAPING_MAX_PROBES = 4
+
+
+def _shp_verdict(fast: int, slow: int):
+    """True = shaped, False = fine, None = no usable reading."""
+    if not fast and not slow:
+        return None
+    return slow >= fast
 
 
 def _shp_load() -> dict:
@@ -20373,8 +20391,10 @@ async def _shp_pass(app, st: dict):
         cands.sort(key=lambda c: st["cpu"].get(c, 50))
         probes = []
         errs = []
-        verdict = None   # True = slow, False = fine
-        for cn in cands[:3]:
+        fast = slow = 0
+        for cn in cands:
+            if fast >= SHAPING_VOTES or slow >= SHAPING_VOTES or len(probes) + len(errs) >= SHAPING_MAX_PROBES:
+                break
             mbps, cpu, why = await _shp_probe(cn)
             if cpu is not None:
                 st["cpu"][cn] = cpu
@@ -20383,12 +20403,10 @@ async def _shp_pass(app, st: dict):
                 continue
             probes.append([cn, round(mbps, 1), cpu])
             if mbps >= thr:
-                verdict = False
-                break
-            if cpu is not None and cpu < SPEED_BUSY_CPU:
-                verdict = True      # slow on a free router: believe it
-                break
-            # slow but busy router — try another one before deciding
+                fast += 1
+            elif cpu is not None and cpu < SPEED_BUSY_CPU:
+                slow += 1           # slow on a free router counts; slow + busy is no vote
+        verdict = _shp_verdict(fast, slow)
         st["last"][key] = {"ts": now, "ip": ip, "probes": probes, "slow": verdict, "errs": errs}
         if verdict is None:
             continue
@@ -20455,9 +20473,10 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     st = _shp_load()
     lines = ["🐌 <b>Наблюдение за шейпингом</b>\n",
-             f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~6 МБ) самого свободного "
-             f"роутера каждой группы и каждого провайдера. Ниже {st['threshold']} Мбит/с "
-             f"при свободном CPU два раза подряд = шейпинг.\n",
+             f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~6 МБ) 2–4 роутеров "
+             f"каждой группы и каждого провайдера (сначала самые свободные). Роутеры "
+             f"голосуют: двое ниже {st['threshold']} Мбит/с при свободном CPU — медленно, "
+             f"двое выше — норма, поровну — медленно. Медленно два прохода подряд = шейпинг.\n",
              f"Наблюдение: <b>{'вкл' if st['enabled'] else 'выкл'}</b> · "
              f"автозамена IP (группы и провайдеры): <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
              "<b>Последние замеры:</b>"]
