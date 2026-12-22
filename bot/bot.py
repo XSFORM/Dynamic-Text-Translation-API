@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.13"
+BOT_VERSION = "HYBRID OVPN+RR v2.14"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -15258,7 +15258,7 @@ HELP_TEXT = f"""
   (нужны SSH-доступы для проверки).
 
   🐌 Шейпинг (Группы IP → «Шейпинг»): раз в
-  20/30/60 мин лёгкий UDP-замер (~6 МБ) 2–4
+  10/20/30/60 мин лёгкий UDP-замер (~6 МБ) 2–4
   роутеров каждой группы и каждого провайдера
   (сначала самые свободные). Роутеры голосуют:
   двое «медленно» (ниже 1.5 Мбит/с при
@@ -20178,7 +20178,7 @@ SHAPING_LOG_FILE = "/root/monitor_bot/shaping_log.json"
 SHAPING_PROBE_MBPS = 8      # enough to tell 0.7 from 5+, ~6 MB per probe
 SHAPING_PROBE_S = 4
 SHAPING_PROBE_WARMUP = 2
-SHAPING_INTERVALS = (20, 30, 60)
+SHAPING_INTERVALS = (10, 20, 30, 60)
 # One fast router used to clear the whole IP — and a router on a different
 # line (Chaka_ofis_11: 5.9 Мбит/с while the rest of TK1 sat at 0.6) is also
 # the idlest one, so it was probed first every time and the group's shaping
@@ -20366,12 +20366,15 @@ async def shaping_watch(app):
     while True:
         st = _shp_load()
         interval = st.get("interval", 30)
+        started = time.time()
         if st.get("enabled"):
             try:
                 await _shp_pass(app, st)
             except Exception as e:
                 logger.warning("shaping_watch: %s", e)
-        await asyncio.sleep(max(5, interval) * 60)
+        # the interval counts from the start of a pass: a pass over a dozen
+        # groups takes minutes, and "every 10 min" should not become 17
+        await asyncio.sleep(max(60, max(5, interval) * 60 - (time.time() - started)))
 
 
 async def _shp_pass(app, st: dict):
