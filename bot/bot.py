@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.15"
+BOT_VERSION = "HYBRID OVPN+RR v2.16"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9842,6 +9842,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await shp_menu(update, context)
     elif data == 'shp_toggle':
         st = _shp_load(); st["enabled"] = not st["enabled"]; _shp_save(st)
+        await shp_menu(update, context)
+    elif data == 'shp_pause':
+        await shp_pause_menu(update, context)
+    elif data.startswith('shp_pause:'):
+        try:
+            h = int(data.split(':', 1)[1])
+        except ValueError:
+            h = 0
+        if h in SHAPING_PAUSE_HOURS:
+            st = _shp_load(); st["pause_until"] = time.time() + h * 3600; _shp_save(st)
+        await shp_menu(update, context)
+    elif data == 'shp_resume':
+        st = _shp_load(); _shp_resume_due(st, now=float("inf")); _shp_save(st)
         await shp_menu(update, context)
     elif data == 'shp_auto':
         st = _shp_load(); st["auto_replace"] = not st["auto_replace"]; _shp_save(st)
@@ -20224,7 +20237,36 @@ def _shp_load() -> dict:
     st.setdefault("cpu", {})         # cn -> last seen CPU %, to pick idle probes
     st.setdefault("since", {})       # ip -> first time seen in use (for ISP IPs)
     st.setdefault("off", [])         # keys the admin chose not to watch
+    st.setdefault("pause_until", 0)  # auto replace paused till this ts (0 = not paused)
     return st
+
+
+SHAPING_PAUSE_HOURS = (1, 3, 5, 8)
+
+
+def _shp_auto_on(st: dict, now: float = None) -> bool:
+    """Auto replace is on and not paused right now."""
+    return bool(st.get("auto_replace")) and (now or time.time()) >= (st.get("pause_until") or 0)
+
+
+def _shp_resume_due(st: dict, now: float = None) -> bool:
+    """The pause is over: clear it and forget what was already reported, so
+    IPs that got shaped during the pause are replaced on the next passes
+    (an «alerted» IP is never acted on twice). True = just resumed."""
+    pu = st.get("pause_until") or 0
+    if not pu or (now or time.time()) < pu:
+        return False
+    st["pause_until"] = 0
+    st["alerted"] = {}
+    return True
+
+
+def _shp_pause_text(st: dict) -> str:
+    pu = st.get("pause_until") or 0
+    if not pu or time.time() >= pu:
+        return ""
+    when = datetime.fromtimestamp(pu, TM_TZ).strftime("%H:%M")
+    return f"⏸ на паузе до {when} (ещё {_fmt_age(pu - time.time())})"
 
 
 def _shp_save(st: dict):
@@ -20379,6 +20421,12 @@ async def shaping_watch(app):
         st = _shp_load()
         interval = st.get("interval", 30)
         started = time.time()
+        if _shp_resume_due(st):
+            _shp_save(st)
+            await admin_notify(app.bot, ADMIN_ID,
+                "▶️ <b>Шейпинг: пауза закончилась</b> — автозамена IP снова работает. "
+                "Шейпнутые за паузу IP будут заменены после двух замеров подряд.",
+                parse_mode="HTML")
         if st.get("enabled"):
             try:
                 await _shp_pass(app, st)
@@ -20442,10 +20490,13 @@ async def _shp_pass(app, st: dict):
         action = "уведомление"
         new_ip = ""
         isp_key = key[4:] if key.startswith("isp:") else ""
-        if gid and st.get("auto_replace"):
+        auto = _shp_auto_on(st, now)
+        if not auto and st.get("auto_replace"):
+            action = "уведомление (автозамена на паузе)"
+        if gid and auto:
             new_ip = await _shp_swap_group(gid, "(шейпинг)")
             action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
-        elif isp_key in ISP_LIST and st.get("auto_replace"):
+        elif isp_key in ISP_LIST and auto:
             new_ip = await _shp_swap_isp(isp_key, "(шейпинг)")
             action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
         _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
@@ -20464,17 +20515,19 @@ async def _shp_pass(app, st: dict):
             text += f"\n\n🔄 {who} на <code>{new_ip}</code>, роутеры подхватят за 5 минут."
             if host_is_swapping(ip):
                 text += f"\n☁️ Шейпнутый <code>{ip}</code> меняется у хостинга — станет свежим запасным."
-        elif isp_key and st.get("auto_replace"):
+        elif isp_key and auto:
             text += ("\n\n⚠️ Свободного рабочего IP для провайдера нет."
                      + (" Шейпнутый IP меняется у хостинга — провайдер перейдёт на новый адрес сам."
                         if host_is_swapping(ip) else ""))
             kb.append([InlineKeyboardButton("🔄 Авто IP", callback_data="aip_menu")])
         elif gid:
-            if st.get("auto_replace"):
+            if auto:
                 text += "\n\n⚠️ Свободного рабочего IP для замены нет — добавьте IP «Для групп»."
             kb.append([InlineKeyboardButton("🔄 Сменить IP группы на запасной", callback_data=f"shp_swap:{gid}")])
         else:
             kb.append([InlineKeyboardButton("🔄 Авто IP", callback_data="aip_menu")])
+        if not auto and st.get("auto_replace"):
+            text += f"\n\n{_shp_pause_text(st)} — IP не меняю, заменю после паузы, если шейпинг останется."
         kb.append([InlineKeyboardButton("🐌 Шейпинг", callback_data="shp_menu")])
         try:
             await admin_notify(app.bot, ADMIN_ID, text, parse_mode="HTML",
@@ -20493,7 +20546,8 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
              f"голосуют: двое ниже {st['threshold']} Мбит/с при свободном CPU — медленно, "
              f"двое выше — норма, поровну — медленно. Медленно два прохода подряд = шейпинг.\n",
              f"Наблюдение: <b>{'вкл' if st['enabled'] else 'выкл'}</b> · "
-             f"автозамена IP (группы и провайдеры): <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>\n",
+             f"автозамена IP (группы и провайдеры): <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>"
+             + (f" · {_shp_pause_text(st)}" if _shp_pause_text(st) else "") + "\n",
              "<b>Последние замеры:</b>"]
     now = time.time()
     off = set(st.get("off", []))
@@ -20515,13 +20569,28 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
                               callback_data="shp_toggle")],
         [InlineKeyboardButton(f"🔄 Автозамена IP: {'вкл' if st['auto_replace'] else 'выкл'}",
                               callback_data="shp_auto")],
+        ([InlineKeyboardButton("▶️ Снять паузу автозамены", callback_data="shp_resume")]
+         if _shp_pause_text(st) else
+         [InlineKeyboardButton("⏸ Пауза автозамены на…", callback_data="shp_pause")]
+         if st["auto_replace"] else []),
         [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int")],
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
     ]
+    kb = [row for row in kb if row]
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def shp_pause_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = [[InlineKeyboardButton(f"⏸ {h} ч", callback_data=f"shp_pause:{h}") for h in SHAPING_PAUSE_HOURS],
+          [InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")]]
+    await safe_edit_text(update.callback_query, context,
+        "⏸ <b>Пауза автозамены</b>\n\nНаблюдение продолжит мерить и писать в журнал, но IP менять "
+        "не будет. Когда пауза кончится, автозамена включится сама и придёт уведомление; "
+        "IP, шейпнутые за паузу, заменятся после двух замеров подряд.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def shp_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
