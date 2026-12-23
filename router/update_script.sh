@@ -2,6 +2,9 @@
 # update_script.sh  --  unified OpenVPN "remote" updater for Padavan / BusyBox
 # Version: v4.0_pptp
 #
+# v12: cron fix really runs (v11 checked for crontab with "command -v",
+#      which this BusyBox lacks, so it silently did nothing).
+#
 # v11 changes:
 #   - The router runs this script EVERY MINUTE (was every 5): after a bot
 #     IP swap the router follows within ~1 min. The script rewrites its own
@@ -96,7 +99,7 @@ USE_INTERVAL=0
 SHOW_FETCH=0
 
 # -------- Self-update config --------
-SELF_VERSION=11
+SELF_VERSION=12
 VERSION_PATH="/router/version.txt"
 SCRIPT_PATH="/router/update_script.sh"
 SELF_FILE="/etc/storage/update_script.sh"
@@ -794,8 +797,8 @@ housekeeping() {
 # (managed by the bot); any other cron entries are kept as they are.
 CRON_LINE="* * * * * /etc/storage/update_script.sh"
 cron_fix() {
-  command -v crontab >/dev/null 2>&1 || return 0
-  _cr=$(crontab -l 2>/dev/null)
+  # no "command -v" here: Padavan's BusyBox ash has no `command` builtin
+  _cr=$(crontab -l 2>/dev/null) || return 0
   echo "$_cr" | grep -q 'update_script\.sh' || return 0
   echo "$_cr" | grep -qxF "$CRON_LINE" && return 0
   { echo "$_cr" | grep -v 'update_script\.sh' | grep -v '^[[:space:]]*$'; echo "$CRON_LINE"; } | crontab - 2>/dev/null || {
