@@ -2,6 +2,11 @@
 # update_script.sh  --  unified OpenVPN "remote" updater for Padavan / BusyBox
 # Version: v4.0_pptp
 #
+# v11 changes:
+#   - The router runs this script EVERY MINUTE (was every 5): after a bot
+#     IP swap the router follows within ~1 min. The script rewrites its own
+#     cron line if it finds an older interval (self-heal, no SSH needed).
+#
 # v10 changes (fast switch):
 #   - The new IP is applied FIRST. Clock sync, domain list, self-update and
 #     the reverse-tunnel IP used to run before it — ~8 downloads with 10-15 s
@@ -91,7 +96,7 @@ USE_INTERVAL=0
 SHOW_FETCH=0
 
 # -------- Self-update config --------
-SELF_VERSION=10
+SELF_VERSION=11
 VERSION_PATH="/router/version.txt"
 SCRIPT_PATH="/router/update_script.sh"
 SELF_FILE="/etc/storage/update_script.sh"
@@ -782,6 +787,21 @@ housekeeping() {
   update_cache_from_server "$ACTIVE_DOMAIN"
   self_update "$ACTIVE_DOMAIN"
   rr_tunnel_update "$ACTIVE_DOMAIN"
+  cron_fix
+}
+
+# Run every minute. Only rewrites a router that already has our cron line
+# (managed by the bot); any other cron entries are kept as they are.
+CRON_LINE="* * * * * /etc/storage/update_script.sh"
+cron_fix() {
+  command -v crontab >/dev/null 2>&1 || return 0
+  _cr=$(crontab -l 2>/dev/null)
+  echo "$_cr" | grep -q 'update_script\.sh' || return 0
+  echo "$_cr" | grep -qxF "$CRON_LINE" && return 0
+  { echo "$_cr" | grep -v 'update_script\.sh' | grep -v '^[[:space:]]*$'; echo "$CRON_LINE"; } | crontab - 2>/dev/null || {
+    log "cron: rewrite failed"; return 0; }
+  log "cron: update_script every minute"
+  persist_flash
 }
 on_exit() {
   housekeeping

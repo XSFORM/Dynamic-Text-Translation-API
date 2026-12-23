@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.18"
+BOT_VERSION = "HYBRID OVPN+RR v2.19"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -5464,7 +5464,7 @@ async def script_ver_bump_confirm(update: Update, context: ContextTypes.DEFAULT_
     await safe_edit_text(q, context,
         f"✅ Версия поднята: <code>{cur_ver}</code> → <code>{new_ver}</code>\n"
         f"📝 SELF_VERSION в скрипте: <code>{new_ver}</code>{warn}\n\n"
-        f"Роутеры подхватят новый скрипт в следующем цикле (~15 мин).",
+        f"Роутеры подхватят новый скрипт в следующем цикле (~1–5 мин).",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -5505,7 +5505,7 @@ async def script_ver_set_receive(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text(
         f"✅ Версия задана: <code>{cur_ver}</code> → <code>{new_ver}</code>\n"
         f"📝 SELF_VERSION в скрипте: <code>{new_ver}</code>{warn}\n\n"
-        f"Роутеры подхватят новый скрипт в следующем цикле (~15 мин).",
+        f"Роутеры подхватят новый скрипт в следующем цикле (~1–5 мин).",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -10240,7 +10240,7 @@ async def _do_ssh_deploy_multi(q_or_msg, context, targets: list, front_ip: str):
             f'{_ip_source_shell(cn)}'
             f'wget -q -O- http://{front_ip}/router/domain_list.txt | grep -E "^[A-Za-z0-9._-]+$" > /tmp/dom.tmp ; '
             f'[ -s /tmp/dom.tmp ] && mv /tmp/dom.tmp /etc/storage/remote_domains.list ; '
-            f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "*/5 * * * * /etc/storage/update_script.sh" ) | crontab - ; '
+            f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "* * * * * /etc/storage/update_script.sh" ) | crontab - ; '
             f'nvram set crond_enable=1 >/dev/null 2>&1 ; nvram commit >/dev/null 2>&1 ; '
             # Did the flash save work? If not, everything above lives only in
             # RAM and is gone after the next reboot — that needs to be seen.
@@ -13659,7 +13659,7 @@ def _router_deploy_exec(cn: str, front_ip: str):
         f'{_ip_source_shell(cn)}'
         f'wget -q -O- http://{front_ip}/router/domain_list.txt | grep -E "^[A-Za-z0-9._-]+$" > /tmp/dom.tmp ; '
         f'[ -s /tmp/dom.tmp ] && mv /tmp/dom.tmp /etc/storage/remote_domains.list ; '
-        f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "*/5 * * * * /etc/storage/update_script.sh" ) | crontab - ; '
+        f'( crontab -l 2>/dev/null | grep -v "update_script\\.sh" ; echo "* * * * * /etc/storage/update_script.sh" ) | crontab - ; '
         f'nvram set crond_enable=1 >/dev/null 2>&1 ; nvram commit >/dev/null 2>&1 ; '
         f'mtd_storage.sh save ; '
         f'echo "=== DEPLOY OK ===" ; '
@@ -15589,7 +15589,7 @@ IP фронта на Aeza меняется кнопкой Aeza
     ↑ GOST: проксирует 443 → VPN:443
     ↑ iptables: PPTP + OpenVPN порты
     │
-  Роутеры (cron каждые 5 мин)
+  Роутеры (cron каждую минуту, с v11)
     → Имеют ISP тег (АГТС/Телеком)
     → Тянут IP из ISP-специфичного файла:
       АГТС → current_vpn_ip_agts.txt
