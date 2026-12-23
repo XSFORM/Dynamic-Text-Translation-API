@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.19"
+BOT_VERSION = "HYBRID OVPN+RR v2.20"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9859,6 +9859,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'shp_auto':
         st = _shp_load(); st["auto_replace"] = not st["auto_replace"]; _shp_save(st)
         await shp_menu(update, context)
+    elif data == 'shp_confirm':
+        st = _shp_load(); st["confirm"] = 2 if st.get("confirm") == 1 else 1; _shp_save(st)
+        await shp_menu(update, context)
     elif data == 'shp_int':
         st = _shp_load()
         cur = st.get("interval", 30)
@@ -15287,7 +15290,15 @@ HELP_TEXT = f"""
   (по умолчанию выкл): группа или провайдер
   (АГТС / Телеком) сразу переходит на рабочий
   запасной, а шейпнутый IP меняется у хостинга
-  (AWS / Aeza) и попадает в список шейпинга. Каждое срабатывание
+  (AWS / Aeza) и попадает в список шейпинга.
+  Шейпнутый IP меняется у хостинга не сразу,
+  а через 2 мин: роутеры (cron каждую минуту)
+  успевают уйти на новый IP без обрыва.
+  Первый медленный замер перепроверяется через
+  2 мин, а не через весь интервал. «✅
+  Подтверждение: 1 замер» — менять сразу по
+  первому медленному замеру (быстрее, но больше
+  ложных замен). Каждое срабатывание
   пишется в журнал: сколько IP прожил, сколько
   трафика прошло, сколько роутеров. Хранится
   1000 записей, листается по 15; «📄 Весь
@@ -18673,7 +18684,7 @@ async def aeza_account_watch(app):
 # --- provider-neutral helpers (Auto IP, shaping, ping use these) ---
 
 def host_is_swapping(ip: str) -> bool:
-    return aws_is_swapping(ip) or aeza_is_swapping(ip)
+    return aws_is_swapping(ip) or aeza_is_swapping(ip) or ip in shp_swap_pending
 
 
 def host_swap_bg(ip: str, reason: str) -> bool:
@@ -20220,10 +20231,24 @@ def _shp_load() -> dict:
     st.setdefault("since", {})       # ip -> first time seen in use (for ISP IPs)
     st.setdefault("off", [])         # keys the admin chose not to watch
     st.setdefault("pause_until", 0)  # auto replace paused till this ts (0 = not paused)
+    st.setdefault("confirm", 2)      # slow passes in a row that make it «shaped»
     return st
 
 
 SHAPING_PAUSE_HOURS = (1, 3, 5, 8)
+SHAPING_RECHECK_S = 120
+
+
+def _shp_suspects() -> set:
+    """Targets with a slow reading not yet confirmed (strikes >= 1, not
+    already reported on this IP)."""
+    st = _shp_load()
+    if st.get("confirm") == 1:
+        return set()
+    last, off = st.get("last", {}), set(st.get("off", []))
+    live = {t[0] for t in _shp_targets()} - off    # stale keys (gone groups) never count
+    return {k for k, n in st.get("strikes", {}).items()
+            if n and k in live and (last.get(k) or {}).get("ip") != st.get("alerted", {}).get(k)}
 
 
 def _shp_auto_on(st: dict, now: float = None) -> bool:
@@ -20259,7 +20284,7 @@ def _shp_save(st: dict):
 # threshold, off, pause_until) belongs to the admin's buttons: a pass takes
 # minutes, and saving its whole copy at the end used to wipe a button pressed
 # meanwhile — the 5-hour pause set at midnight never took effect.
-SHAPING_RUNTIME_KEYS = ("strikes", "alerted", "last", "cpu", "since")
+SHAPING_RUNTIME_KEYS = ("strikes", "alerted", "last", "cpu", "since")  # «confirm» is a button
 
 
 def _shp_save_runtime(st: dict):
@@ -20343,6 +20368,33 @@ async def _shp_probe(cn: str):
     return mbps, cpu, ""
 
 
+SHAPING_SWAP_DELAY_S = 120   # keep the shaped IP alive while routers move off it
+shp_swap_pending = set()     # shaped IPs waiting for that delay: never a spare
+
+
+def _shp_swap_later(ip: str):
+    """The group/ISP has already moved to a new IP. Routers pick it up on
+    their next cron run (every minute), so the shaped address stays up for
+    SHAPING_SWAP_DELAY_S — slow but alive — and only then goes to the
+    hosting for a new IP. Before, it was released at once and every router
+    sat on a dead address until its next run (up to a minute offline)."""
+    if not ip or ip in shp_swap_pending:
+        return
+    shp_swap_pending.add(ip)
+
+    async def _later():
+        try:
+            await asyncio.sleep(SHAPING_SWAP_DELAY_S)
+        finally:
+            shp_swap_pending.discard(ip)
+        host_swap_bg(ip, "shaping")
+    try:
+        asyncio.get_running_loop().create_task(_later())
+    except RuntimeError:
+        shp_swap_pending.discard(ip)
+        host_swap_bg(ip, "shaping")
+
+
 async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
     """Move a group to a spare IP that answers. Returns the new IP or ''.
     Then the shaped address gets a new IP on its AWS server — started only
@@ -20351,7 +20403,10 @@ async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
     shaped = load_ip_groups().get(gid, {}).get("ip", "")
     new_ip = await _shp_swap_group_move(gid, reason_note)
     if shaped:
-        host_swap_bg(shaped, "shaping")
+        if new_ip:
+            _shp_swap_later(shaped)          # routers move first, then the swap
+        else:
+            host_swap_bg(shaped, "shaping")  # nowhere to move: new IP in place
     return new_ip
 
 
@@ -20387,7 +20442,10 @@ async def _shp_swap_isp(isp: str, reason_note: str = "") -> str:
     if not shaped:
         return ""
     new_ip = await _shp_swap_isp_move(isp, shaped, reason_note)
-    host_swap_bg(shaped, "shaping")
+    if new_ip and shaped not in {_get_current_isp_ip(i) for i in ISP_LIST}:
+        _shp_swap_later(shaped)
+    else:
+        host_swap_bg(shaped, "shaping")
     return new_ip
 
 
@@ -20421,11 +20479,19 @@ async def shaping_watch(app):
             _shp_save(st)
             await admin_notify(app.bot, ADMIN_ID,
                 "▶️ <b>Шейпинг: пауза закончилась</b> — автозамена IP снова работает. "
-                "Шейпнутые за паузу IP будут заменены после двух замеров подряд.",
+                "Шейпнутые за паузу IP будут заменены после подтверждения замером.",
                 parse_mode="HTML")
         if st.get("enabled"):
             try:
                 await _shp_pass(app, st)
+                # a first slow reading is re-checked in 2 min, not a whole
+                # interval later: shaping is confirmed (and fixed) that much sooner
+                for _ in range(2):
+                    sus = _shp_suspects()
+                    if not sus:
+                        break
+                    await asyncio.sleep(SHAPING_RECHECK_S)
+                    await _shp_pass(app, _shp_load(), only=sus)
             except Exception as e:
                 logger.warning("shaping_watch: %s", e)
         # the interval counts from the start of a pass: a pass over a dozen
@@ -20433,15 +20499,19 @@ async def shaping_watch(app):
         await asyncio.sleep(max(60, max(5, interval) * 60 - (time.time() - started)))
 
 
-async def _shp_pass(app, st: dict):
+async def _shp_pass(app, st: dict, only=None):
+    """only: a set of keys = a quick re-check of the suspects, not a full pass."""
     online = get_online_clients()
     now = time.time()
     thr = st.get("threshold", 1.5)
+    confirm = 1 if st.get("confirm") == 1 else 2
     ipg = load_ip_groups()
     off = set(st.get("off", []))
     for key, title, ip, members in _shp_targets():
         if key in off:
             continue   # unticked by the admin (e.g. АГТС — the answer is known)
+        if only is not None and key not in only:
+            continue
         cands = [cn for cn in members if cn in online]
         if not cands:
             continue
@@ -20475,7 +20545,7 @@ async def _shp_pass(app, st: dict):
                 st["alerted"].pop(key, None)   # recovered
             continue
         st["strikes"][key] = st["strikes"].get(key, 0) + 1
-        if st["strikes"][key] < 2 or st["alerted"].get(key) == ip:
+        if st["strikes"][key] < confirm or st["alerted"].get(key) == ip:
             continue
         # Two slow passes in a row on this IP — report (and maybe act)
         gid = key[2:] if key.startswith("g:") else ""
@@ -20504,7 +20574,8 @@ async def _shp_pass(app, st: dict):
         st["strikes"][key] = 0
         text = (f"🐌 <b>Шейпинг: {escape(title)}</b> · <code>{ip}</code>\n"
                 f"{escape(pr)}\n"
-                f"Два замера подряд ниже {thr} Мбит/с при свободном процессоре.\n"
+                + ("Замер" if confirm == 1 else "Два замера подряд") +
+                f" ниже {thr} Мбит/с при свободном процессоре.\n"
                 f"IP в работе: {_fmt_age(age)} · трафик за сегодня: {traffic:.1f} ГБ · "
                 f"роутеров: {len(members)}")
         kb = []
@@ -20512,7 +20583,10 @@ async def _shp_pass(app, st: dict):
             who = "Группа переведена" if gid else "Провайдер переведён"
             text += f"\n\n🔄 {who} на <code>{new_ip}</code>, роутеры подхватят за 5 минут."
             if host_is_swapping(ip):
-                text += f"\n☁️ Шейпнутый <code>{ip}</code> меняется у хостинга — станет свежим запасным."
+                text += (f"\n☁️ Шейпнутый <code>{ip}</code> поменяется у хостинга через "
+                         f"{SHAPING_SWAP_DELAY_S // 60} мин (роутеры успеют уйти) — станет свежим запасным."
+                         if ip in shp_swap_pending else
+                         f"\n☁️ Шейпнутый <code>{ip}</code> меняется у хостинга — станет свежим запасным.")
         elif isp_key and auto:
             text += ("\n\n⚠️ Свободного рабочего IP для провайдера нет."
                      + (" Шейпнутый IP меняется у хостинга — провайдер перейдёт на новый адрес сам."
@@ -20541,7 +20615,11 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["🐌 <b>Наблюдение за шейпингом</b>\n",
              f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~6 МБ) самого свободного "
              f"роутера каждой группы и каждого провайдера. Ниже {st['threshold']} Мбит/с "
-             f"при свободном CPU два раза подряд = шейпинг.\n",
+             f"при свободном CPU = медленно; "
+             + ("один раз = шейпинг.\n" if st.get("confirm") == 1 else
+                f"медленно — перепроверка через {SHAPING_RECHECK_S // 60} мин, два раза подряд = шейпинг.\n")
+             + f"После замены шейпнутый IP живёт ещё {SHAPING_SWAP_DELAY_S // 60} мин, чтобы роутеры "
+               f"перешли без обрыва.\n",
              f"Наблюдение: <b>{'вкл' if st['enabled'] else 'выкл'}</b> · "
              f"автозамена IP (группы и провайдеры): <b>{'вкл' if st['auto_replace'] else 'выкл'}</b>"
              + (f" · {_shp_pause_text(st)}" if _shp_pause_text(st) else "") + "\n",
@@ -20570,7 +20648,9 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
          if _shp_pause_text(st) else
          [InlineKeyboardButton("⏸ Пауза автозамены на…", callback_data="shp_pause")]
          if st["auto_replace"] else []),
-        [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int")],
+        [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int"),
+         InlineKeyboardButton(f"✅ Подтверждение: {1 if st.get('confirm') == 1 else 2} замер"
+                              + ("" if st.get("confirm") == 1 else "а"), callback_data="shp_confirm")],
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
