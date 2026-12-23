@@ -2,6 +2,16 @@
 # update_script.sh  --  unified OpenVPN "remote" updater for Padavan / BusyBox
 # Version: v4.0_pptp
 #
+# v10 changes (fast switch):
+#   - The new IP is applied FIRST. Clock sync, domain list, self-update and
+#     the reverse-tunnel IP used to run before it — ~8 downloads with 10-15 s
+#     timeouts each. When the old front was already gone they timed out one
+#     by one and the switch took 2-3 minutes. Now they run at the very end
+#     (on exit, still under the lock).
+#   - The "Remote VPN Server" field (vpnc_peer) always gets the OpenVPN IP,
+#     on every run — no separate PPTP download any more (PPTP is retired).
+#   - Small flag/port/protocol downloads time out after 5 s instead of 10.
+#
 # v2.1 changes (self-heal fix):
 #   - "no change" now checks the LIVE tunnel, not just the config IP.
 #     If the IP is already correct but the tunnel is DOWN -> force a restart
@@ -81,7 +91,7 @@ USE_INTERVAL=0
 SHOW_FETCH=0
 
 # -------- Self-update config --------
-SELF_VERSION=9
+SELF_VERSION=10
 VERSION_PATH="/router/version.txt"
 SCRIPT_PATH="/router/update_script.sh"
 SELF_FILE="/etc/storage/update_script.sh"
@@ -760,7 +770,25 @@ if [ -f "$LOCK_FILE" ]; then
   rm -f "$LOCK_FILE"
 fi
 echo "$$:$NOW" > "$LOCK_FILE"
-trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
+
+# Housekeeping that must not delay an IP switch: runs once, on exit, while
+# the lock is still held. Needs a working domain (ACTIVE_DOMAIN).
+_HK_DONE=""
+housekeeping() {
+  [ -n "$_HK_DONE" ] && return 0
+  _HK_DONE=1
+  [ -n "$ACTIVE_DOMAIN" ] || return 0
+  clock_sync
+  update_cache_from_server "$ACTIVE_DOMAIN"
+  self_update "$ACTIVE_DOMAIN"
+  rr_tunnel_update "$ACTIVE_DOMAIN"
+}
+on_exit() {
+  housekeeping
+  rm -f "$LOCK_FILE"
+}
+trap 'on_exit' EXIT
+trap '_HK_DONE=1; rm -f "$LOCK_FILE"; exit 1' INT TERM
 
 # -------- Connected-check gate (the key fingerprint fix) --------
 if [ "$CONNECTED_CHECK" = "1" ] && [ "$FORCE" -ne 1 ]; then
@@ -838,14 +866,13 @@ clock_sync() {
     log "clock: corrected by $((_cs - _cn))s from server time"
   fi
 }
-clock_sync
 
 # -------- Scan flags (optional, best-effort) from the active domain --------
 IP_SCAN_OFF=0; PORT_SCAN_OFF=0; TMP_FLAG="/tmp/vpn_scan_flag.txt"
-if wget -q -T 10 -O "$TMP_FLAG" "$SCHEME://$ACTIVE_DOMAIN/ip_scan_off.txt" 2>/dev/null; then
+if wget -q -T 5 -O "$TMP_FLAG" "$SCHEME://$ACTIVE_DOMAIN/ip_scan_off.txt" 2>/dev/null; then
   [ "$(head -n1 "$TMP_FLAG" 2>/dev/null | tr -cd '01')" = "1" ] && IP_SCAN_OFF=1
 fi
-if wget -q -T 10 -O "$TMP_FLAG" "$SCHEME://$ACTIVE_DOMAIN/port_scan_off.txt" 2>/dev/null; then
+if wget -q -T 5 -O "$TMP_FLAG" "$SCHEME://$ACTIVE_DOMAIN/port_scan_off.txt" 2>/dev/null; then
   [ "$(head -n1 "$TMP_FLAG" 2>/dev/null | tr -cd '01')" = "1" ] && PORT_SCAN_OFF=1
 fi
 if [ "$IP_SCAN_OFF" -eq 1 ] && [ "$PORT_SCAN_OFF" -eq 1 ]; then
@@ -854,20 +881,14 @@ if [ "$IP_SCAN_OFF" -eq 1 ] && [ "$PORT_SCAN_OFF" -eq 1 ]; then
   exit 0
 fi
 
-update_cache_from_server "$ACTIVE_DOMAIN"
-
-# -------- Self-update check --------
-self_update "$ACTIVE_DOMAIN"
-
-# -------- Reverse tunnel IP update --------
-rr_tunnel_update "$ACTIVE_DOMAIN"
+# Domain list, self-update and reverse-tunnel IP: see housekeeping() (on exit)
 
 # -------- Emergency config check --------
 EMERGENCY_FLAG_PATH="/router/emergency.flag"
 EMERGENCY_OEC_PATH="/router/emergency_oec.txt"
 
 _eflag="/tmp/emg_flag.$$"
-if wget -q -T 10 -O "$_eflag" "$SCHEME://$ACTIVE_DOMAIN$EMERGENCY_FLAG_PATH" 2>/dev/null && [ -s "$_eflag" ]; then
+if wget -q -T 5 -O "$_eflag" "$SCHEME://$ACTIVE_DOMAIN$EMERGENCY_FLAG_PATH" 2>/dev/null && [ -s "$_eflag" ]; then
   rm -f "$_eflag"
   _eoec="/tmp/emg_oec.$$"
   if wget -q -T 10 -O "$_eoec" "$SCHEME://$ACTIVE_DOMAIN$EMERGENCY_OEC_PATH" 2>/dev/null && [ -s "$_eoec" ]; then
@@ -1004,6 +1025,17 @@ fi
 
 # ======== OpenVPN mode (default) ========
 
+# "Remote VPN Server" field: OpenVPN's primary remote on these builds — it
+# must carry the same IP as the tunnel. Written only when it differs.
+sync_peer() {
+  _sp_ip="$1"
+  [ -n "$_sp_ip" ] || return 0
+  _sp_cur=$(nvram get vpnc_peer 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]//g')
+  [ "$_sp_cur" = "$_sp_ip" ] && return 0
+  nvram_set_verified vpnc_peer "$_sp_ip"
+  log "vpnc_peer sync: $_sp_cur -> $_sp_ip"
+}
+
 # -------- Parse current remote --------
 REMOTE_LINE=$(grep '^remote ' "$RUNTIME_CONF" 2>/dev/null | head -n1)
 CUR_IP=""; CUR_PORT=""; CUR_PROTO=""
@@ -1022,7 +1054,7 @@ fi
 NEW_PORT="$CUR_PORT"
 if [ "$PORT_SCAN_OFF" -ne 1 ]; then
   TMP_PORT="/tmp/vpn_new_port.txt"
-  if wget -q -T 10 -O "$TMP_PORT" "$SCHEME://$ACTIVE_DOMAIN$PORT_PATH" 2>/dev/null; then
+  if wget -q -T 5 -O "$TMP_PORT" "$SCHEME://$ACTIVE_DOMAIN$PORT_PATH" 2>/dev/null; then
     RAW_PORT=$(head -n1 "$TMP_PORT" 2>/dev/null | tr -cd '0123456789')
     if [ -n "$RAW_PORT" ] && [ "$RAW_PORT" -ge 1 ] 2>/dev/null && [ "$RAW_PORT" -le 65535 ] 2>/dev/null; then
       NEW_PORT="$RAW_PORT"
@@ -1035,7 +1067,7 @@ fi
 # -------- Fetch protocol from server --------
 VPN_PROTO="$CUR_PROTO"
 TMP_PROTO="/tmp/vpn_proto.txt"
-if wget -q -T 10 -O "$TMP_PROTO" "$SCHEME://$ACTIVE_DOMAIN$PROTOCOL_PATH" 2>/dev/null; then
+if wget -q -T 5 -O "$TMP_PROTO" "$SCHEME://$ACTIVE_DOMAIN$PROTOCOL_PATH" 2>/dev/null; then
   RAW_PROTO=$(head -n1 "$TMP_PROTO" 2>/dev/null | tr -cd 'a-z')
   case "$RAW_PROTO" in
     tcp|udp) VPN_PROTO="$RAW_PROTO" ;;
@@ -1054,6 +1086,7 @@ fi
 if [ "$CUR_IP" = "$NEW_IP" ] && [ "$CUR_PORT" = "$NEW_PORT" ] && [ "$CUR_PROTO" = "$VPN_PROTO" ] && tunnel_up; then
   # Ensure managed block exists in flash config (idempotent, cmp -s skips if unchanged)
   storage_conf_sync "$NEW_IP" "$NEW_PORT" "$VPN_PROTO"
+  sync_peer "$NEW_IP"
   log "no change ($CUR_IP:$CUR_PORT:$VPN_PROTO), tunnel up -> ok"
   echo "$NOW" > "$STAMP_FILE"
   send_beacon "$ACTIVE_DOMAIN" "ok"
@@ -1071,26 +1104,8 @@ fi
 # -------- Flash config (survives reboot) --------
 storage_conf_sync "$NEW_IP" "$NEW_PORT" "$VPN_PROTO"
 
-# -------- Sync vpnc_peer (PPTP field) so it stays current --------
-TMP_PPTP="/tmp/pptp_new_ip.txt"
-for D in $(read_domains); do
-  if wget -q -T 15 -O "$TMP_PPTP" "$SCHEME://$D$PPTP_SOURCE_PATH" 2>/dev/null; then
-    _PPTP_RAW=$(head -n1 "$TMP_PPTP" 2>/dev/null)
-    _PPTP_CLEAN=$(clean_line "$_PPTP_RAW")
-    if [ -n "$_PPTP_CLEAN" ]; then
-      echo "$_PPTP_CLEAN" | grep -q ':' && _PPTP_CLEAN=$(echo "$_PPTP_CLEAN" | cut -d: -f1)
-      if is_valid_host "$_PPTP_CLEAN"; then
-        _CUR_PEER=$(nvram get vpnc_peer 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]//g')
-        if [ "$_CUR_PEER" != "$_PPTP_CLEAN" ]; then
-          nvram_set_verified vpnc_peer "$_PPTP_CLEAN"
-          log "vpnc_peer sync: $_CUR_PEER -> $_PPTP_CLEAN"
-        fi
-        break
-      fi
-    fi
-  fi
-done
-rm -f "$TMP_PPTP"
+# -------- "Remote VPN Server" field = the OpenVPN IP --------
+sync_peer "$NEW_IP"
 
 # -------- Normalize config to a SINGLE managed remote line --------
 TMP_CONF="${RUNTIME_CONF}.tmp_edit"; : > "$TMP_CONF"; done_flag=0
