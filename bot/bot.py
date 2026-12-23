@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.16"
+BOT_VERSION = "HYBRID OVPN+RR v2.17"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20273,6 +20273,20 @@ def _shp_save(st: dict):
     atomic_write(SHAPING_FILE, json.dumps(st, ensure_ascii=False))
 
 
+# What a pass writes back. Everything else (enabled, auto_replace, interval,
+# threshold, off, pause_until) belongs to the admin's buttons: a pass takes
+# minutes, and saving its whole copy at the end used to wipe a button pressed
+# meanwhile — the 5-hour pause set at midnight never took effect.
+SHAPING_RUNTIME_KEYS = ("strikes", "alerted", "last", "cpu", "since")
+
+
+def _shp_save_runtime(st: dict):
+    fresh = _shp_load()
+    for k in SHAPING_RUNTIME_KEYS:
+        fresh[k] = st.get(k, fresh.get(k))
+    _shp_save(fresh)
+
+
 def _shp_log_add(entry: dict):
     try:
         with open(SHAPING_LOG_FILE, encoding="utf-8") as f:
@@ -20490,7 +20504,9 @@ async def _shp_pass(app, st: dict):
         action = "уведомление"
         new_ip = ""
         isp_key = key[4:] if key.startswith("isp:") else ""
-        auto = _shp_auto_on(st, now)
+        live = _shp_load()          # a button may have been pressed during this pass
+        st["auto_replace"], st["pause_until"] = live["auto_replace"], live["pause_until"]
+        auto = _shp_auto_on(st, time.time())
         if not auto and st.get("auto_replace"):
             action = "уведомление (автозамена на паузе)"
         if gid and auto:
@@ -20534,7 +20550,7 @@ async def _shp_pass(app, st: dict):
                                        reply_markup=InlineKeyboardMarkup(kb))
         except Exception:
             pass
-    _shp_save(st)
+    _shp_save_runtime(st)
 
 
 async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
