@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.20"
+BOT_VERSION = "HYBRID OVPN+RR v2.21"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20442,6 +20442,20 @@ async def _shp_swap_isp(isp: str, reason_note: str = "") -> str:
     if not shaped:
         return ""
     new_ip = await _shp_swap_isp_move(isp, shaped, reason_note)
+    if new_ip:
+        # the other ISP sat on the same (shared) IP: take it along to the new
+        # one if that is shared too — otherwise the shaped IP would have to be
+        # swapped at once (in place) and the routers of THIS ISP would sit on
+        # a dead address until their next run
+        entry = next((e for e in load_ip_pool() if e["ip"] == new_ip), {})
+        if entry.get("isp", "all") == "all":
+            for other in ISP_LIST:
+                if other != isp and _get_current_isp_ip(other) == shaped:
+                    _apply_isp_ip(other, new_ip)
+                    auto_ip_fail_count[other] = 0
+                    auto_ip_down_count[other] = 0
+                    rr_append_history(f"SHAPING-{other.upper()}: {shaped} -> {new_ip} "
+                                      f"(вместе с {isp.upper()}, общий IP)")
     if new_ip and shaped not in {_get_current_isp_ip(i) for i in ISP_LIST}:
         _shp_swap_later(shaped)
     else:
