@@ -20868,9 +20868,20 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
              f"его напрямую (мимо VPN). Ниже {st.get('threshold', 1.5)} Мбит/с — IP шейпнутый.", ""]
     if note:
         lines += [note, ""]
-    kb = []
+    rows = []
     for x in load_ip_pool():
-        kb.append([InlineKeyboardButton(f"{x['ip']} · {x.get('label', '')}", callback_data=f"ipc_run:{x['ip']}")])
+        who = ip_in_use(x["ip"])
+        if host_is_swapping(x["ip"]):
+            mark, tail, rank = "⏳", "меняется", 2
+        elif who:
+            mark, tail, rank = "🔒", ", ".join(w.replace("группа ", "") for w in who), 0
+        else:
+            mark, tail, rank = "🟢", "свободен", 1
+        rows.append((rank, [InlineKeyboardButton(f"{mark} {x['ip']} · {tail} · {x.get('label', '')}",
+                                                 callback_data=f"ipc_run:{x['ip']}")]))
+    rows.sort(key=lambda r: r[0])      # in use first, then spares, then swapping
+    kb = [r[1] for r in rows]
+    lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · ⏳ меняется у хостинга")
     kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
     kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
     await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
