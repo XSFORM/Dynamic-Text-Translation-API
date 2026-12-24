@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.29"
+BOT_VERSION = "HYBRID OVPN+RR v2.30"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -16872,15 +16872,11 @@ AWS_SWAP_MAX_ATTEMPTS = 20
 AWS_HOLD_MAX = 3                # blacklisted IPs kept allocated during one swap (region quota ~5)
 AWS_SWAP_SETTLE_S = 20          # wait after attach before probing the new IP
 AWS_OWN_IP_PREFIX = "rr-ip-"    # static IPs this bot allocates (only these get swept)
-# Static IPs of one account/region come back in a loop of 2-3 shaped ones.
-# A new server got fresh addresses — it takes a dynamic IP from the region's
-# big pool. Same trick without a new server: drop the static IP (the server
-# falls back to a dynamic one), then stop/start for another dynamic one.
-AWS_LOOP_LIMIT = 5              # failed candidates in a row -> dynamic IP
-AWS_DYN_CYCLES = 3              # dynamic IPs to try (1 free + 2 stop/start)
-AWS_FRONT_SAVE = ("netfilter-persistent save >/dev/null 2>&1 || "
-                  "{ mkdir -p /etc/iptables && iptables-save > /etc/iptables/rules.v4; } ; echo SAVED")
-AWS_FRONT_NAT = "iptables -t nat -S PREROUTING 2>/dev/null | grep -c DNAT"
+# Static IPs of one account/region come back in a loop of 2-3 shaped ones;
+# then the swap stops and asks to recreate the server (new server = new IPs).
+# (v2.29 tried the dynamic IP + stop/start instead: stop/start was refused by
+# some accounts and wiped iptables on others — reverted in v2.30.)
+AWS_LOOP_LIMIT = 5              # failed candidates in a row -> stop, ask to recreate
 AWS_REASONS = {"blocked": "блокировка", "shaping": "шейпинг", "manual": "вручную"}
 aws_swapping = set()            # (account, region, instance) being swapped right now
 aws_swapping_ips = set()        # every address those swaps touched (old one and candidates)
@@ -16997,7 +16993,7 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
 
         for attempt in range(1, AWS_SWAP_MAX_ATTEMPTS + 1):
             if misses >= AWS_LOOP_LIMIT:
-                await say(f"🔁 Статические IP ходят по кругу ({misses} подряд) — пробую динамический IP сервера")
+                await say(f"🔁 Статические IP ходят по кругу ({misses} подряд) — останавливаюсь")
                 break
             res["attempts"] = attempt
             ok, statics = await asyncio.to_thread(aws_list_static_ips, acc, region)
@@ -17096,78 +17092,12 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
             misses += 1
             await say(f"[{attempt}] 🔴 {cand['ip']} тоже заблокирован, дальше...")
 
-        # ---- the static pool is exhausted or looping: dynamic IP of the server
-        for hn in held:      # held static IPs are of no use from here on
-            await asyncio.to_thread(aws_release_static_ip, acc, region, hn)
-        held.clear()
-        # make the forwarding survive the stop/start (it is on the server now)
-        await asyncio.to_thread(ssh_exec, current_ip, 22, user, pwd, AWS_FRONT_SAVE, 30)
-        ok, statics = await asyncio.to_thread(aws_list_static_ips, acc, region)
-        if not ok:
-            res["error"] = f"AWS: {statics}"
-            return res
-        attached = next((s for s in statics if s["attached_to"] == instance), None)
-        if attached:
-            ok, err = await asyncio.to_thread(aws_detach_static_ip, acc, region, attached["name"])
-            if not ok:
-                res["error"] = f"не удалось отвязать {attached['ip']}: {err}"
-                return res
-            await asyncio.to_thread(aws_release_static_ip, acc, region, attached["name"])
-        for cyc in range(AWS_DYN_CYCLES):
-            res["attempts"] += 1
-            if cyc:
-                await say(f"[dyn {cyc + 1}] 🔄 Стоп/старт сервера за новым адресом (~2 мин)...")
-                ok, err = await asyncio.to_thread(aws_stop_start, acc, region, instance)
-                if not ok:
-                    res["error"] = f"стоп/старт: {err}"
-                    return res
-            ok, ip = await asyncio.to_thread(aws_wait_public_ip, acc, region, instance,
-                                             current_ip if cyc else "")
-            if not ok:
-                res["error"] = f"динамический IP: {ip}"
-                return res
-            why = bl_hit(ip) or ("уже был в этой замене" if ip in seen else "")
-            seen.add(ip)
-            touched.add(ip)
-            aws_swapping_ips.add(ip)
-            pool_replace_ip(current_ip, ip, f"(AWS {AWS_REASONS.get(reason, reason)}, динамический IP)")
-            _pool_set_static_name(ip, "")
-            current_ip = res["new_ip"] = ip
-            if why:
-                res["tried"].append((ip, f"динамический — {why}"))
-                await say(f"[dyn {cyc + 1}] 🚫 {ip} — {why}")
-                continue
-            await say(f"[dyn {cyc + 1}] ⏳ Динамический {ip}, жду SSH...")
-            status = "front_down"
-            for _ in range(6):    # after a start sshd needs a while
-                await asyncio.sleep(settle)
-                status, _x = await asyncio.to_thread(check_front_status, ip, user, pwd)
-                if status != "front_down":
-                    break
-            if status == "front_down":
-                res["tried"].append((ip, "динамический — нет SSH"))
-                res["error"] = f"динамический {ip}: сервер недоступен по SSH"
-                return res
-            if status != "ok":
-                res["tried"].append((ip, "динамический — заблокирован"))
-                bl_add(ip, "blocked", label)
-                continue
-            if cyc:   # after a restart: is the forwarding back?
-                okn, out = await asyncio.to_thread(ssh_exec, ip, 22, user, pwd, AWS_FRONT_NAT, 20)
-                if okn and out.strip().splitlines() and out.strip().splitlines()[-1].strip() == "0":
-                    res["tried"].append((ip, "динамический — после перезапуска нет правил DNAT"))
-                    res["error"] = (f"сервер на {ip} перезапущен, но правила проброса (iptables) "
-                                    f"не восстановились — настрой проброс заново")
-                    return res
-            sv = await swap_shape_verdict(ip, say, res["attempts"])
-            if sv == "shaped":
-                res["tried"].append((ip, "динамический — шейпинг (проверка скорости)"))
-                bl_add(ip, "shaping", label)
-                continue
-            res["tried"].append((ip, "динамический, рабочий" + ("" if sv == "clean" else ", скорость не проверена")))
-            res["ok"] = True
-            return res
-        res["error"] = f"статические и {AWS_DYN_CYCLES} динамических IP — без рабочего"
+        if misses >= AWS_LOOP_LIMIT:
+            res["loop"] = True
+            res["error"] = (f"статические IP ходят по кругу ({misses} неудачных подряд) — "
+                            f"AWS выдаёт одни и те же. Пересоздай сервер: у нового будут другие адреса")
+        else:
+            res["error"] = f"{AWS_SWAP_MAX_ATTEMPTS} попыток без рабочего IP"
         return res
     except Exception as e:
         res["error"] = f"сбой: {_aws_err(e)}"
@@ -17264,7 +17194,9 @@ def aws_result_text(res: dict) -> str:
     if res["skipped"]:
         return f"☁️ AWS{lb}: замена не запускалась — {escape(res['error'])}"
     tried = "\n".join(f"  • <code>{ip}</code> — {escape(w)}" for ip, w in res["tried"][-20:])
-    return (f"⚠️ <b>AWS: рабочий IP не найден</b>{lb}\n"
+    head = ("🔁 <b>AWS: петля IP — пересоздай сервер</b>" if res.get("loop")
+            else "⚠️ <b>AWS: рабочий IP не найден</b>")
+    return (f"{head}{lb}\n"
             f"Было: <code>{res['old_ip']}</code> ({why}) · сейчас на сервере: <code>{res['new_ip']}</code>\n"
             f"Причина: {escape(res['error'])}\n" + (f"Пробовали:\n{tried}" if tried else ""))
 
@@ -17850,42 +17782,6 @@ def aws_get_instance_state(acc: dict, region: str, name: str) -> tuple:
     try:
         inst = _ls_client(acc, region).get_instance(instanceName=name)["instance"]
         return True, (inst.get("state") or {}).get("name", "")
-    except Exception as e:
-        return False, _aws_err(e)
-
-
-def aws_wait_public_ip(acc: dict, region: str, name: str, exclude: str = "",
-                       timeout: int = 300) -> tuple:
-    """Wait until the server runs with a dynamic public IP other than
-    `exclude`. (ok, ip | error)."""
-    try:
-        c = _ls_client(acc, region)
-        end = time.time() + timeout
-        while time.time() < end:
-            inst = c.get_instance(instanceName=name)["instance"]
-            ip = inst.get("publicIpAddress", "")
-            state = (inst.get("state") or {}).get("name", "")
-            if state == "running" and ip and ip != exclude and not inst.get("isStaticIp"):
-                return True, ip
-            time.sleep(5)
-        return False, f"сервер не получил новый адрес за {timeout // 60} мин"
-    except Exception as e:
-        return False, _aws_err(e)
-
-
-def aws_stop_start(acc: dict, region: str, name: str, timeout: int = 300) -> tuple:
-    """Stop the server, wait for "stopped", start it. (ok, error)."""
-    try:
-        c = _ls_client(acc, region)
-        c.stop_instance(instanceName=name)
-        end = time.time() + timeout
-        while time.time() < end:
-            st = (c.get_instance(instanceName=name)["instance"].get("state") or {}).get("name", "")
-            if st == "stopped":
-                c.start_instance(instanceName=name)
-                return True, ""
-            time.sleep(5)
-        return False, f"сервер не остановился за {timeout // 60} мин"
     except Exception as e:
         return False, _aws_err(e)
 
