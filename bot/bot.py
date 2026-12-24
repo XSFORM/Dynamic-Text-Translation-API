@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.23"
+BOT_VERSION = "HYBRID OVPN+RR v2.24"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9718,6 +9718,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ipc_menu(update, context)
     elif data.startswith('ipc_run:'):
         asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
+    elif data == 'ipc_toggle':
+        st = _shp_load(); st["ipc_on"] = not st.get("ipc_on", True); _shp_save(st)
+        await ipc_menu(update, context)
     elif data == 'ipc_router':
         await ipc_router_start(update, context)
     elif data == 'shp_thr':
@@ -15336,7 +15339,16 @@ HELP_TEXT = f"""
   2 мин, а не через весь интервал. «✅
   Подтверждение: 1 замер» — менять сразу по
   первому медленному замеру (быстрее, но больше
-  ложных замен). Каждое срабатывание
+  ложных замен).
+  🔬 Проверить IP на шейпинг — фронт отдаёт
+  поток 4 Мбит/с на порт 80, роутер проверки
+  (по умолчанию ASTU, пустой) качает его
+  напрямую, мимо VPN. Ниже порога — шейпнутый.
+  Так же проверяется каждый новый IP при
+  замене у AWS / Aeza: уже шейпнутый (чужой
+  из пула AWS) — в список шейпинга, берётся
+  следующий. Роутер не в сети — IP берётся без
+  проверки скорости. Выключается там же. Каждое срабатывание
   пишется в журнал: сколько IP прожил, сколько
   трафика прошло, сколько роутеров. Хранится
   1000 записей, листается по 15; «📄 Весь
@@ -16845,6 +16857,7 @@ async def aws_bl_clear(update: Update, context: ContextTypes.DEFAULT_TYPE, secti
 AWS_SWAP_LOG_FILE = "/root/monitor_bot/aws_swap_log.json"
 AWS_SETTINGS_FILE = "/root/monitor_bot/aws_settings.json"
 AWS_SWAP_MAX_ATTEMPTS = 20
+AWS_HOLD_MAX = 3                # blacklisted IPs kept allocated during one swap (region quota ~5)
 AWS_SWAP_SETTLE_S = 20          # wait after attach before probing the new IP
 AWS_OWN_IP_PREFIX = "rr-ip-"    # static IPs this bot allocates (only these get swept)
 AWS_REASONS = {"blocked": "блокировка", "shaping": "шейпинг", "manual": "вручную"}
@@ -16957,6 +16970,7 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
         current_ip = old_ip
         seen = {old_ip}
         skip_names = set()
+        held = []     # our blacklisted IPs kept allocated, so AWS can't hand them straight back
         settle = AWS_SWAP_SETTLE_S
 
         for attempt in range(1, AWS_SWAP_MAX_ATTEMPTS + 1):
@@ -16975,6 +16989,11 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
             else:
                 name = AWS_OWN_IP_PREFIX + os.urandom(4).hex()
                 ok, ip = await asyncio.to_thread(aws_allocate_static_ip, acc, region, name)
+                if not ok and held:   # region quota full of held ones: let them go, try once more
+                    for hn in held:
+                        await asyncio.to_thread(aws_release_static_ip, acc, region, hn)
+                    held.clear()
+                    ok, ip = await asyncio.to_thread(aws_allocate_static_ip, acc, region, name)
                 if not ok:
                     res["error"] = f"не удалось заказать IP: {ip}"
                     return res
@@ -16987,7 +17006,11 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
                 await say(f"[{attempt}] 🚫 {cand['ip']} — {why}, отбрасываю")
                 skip_names.add(cand["name"])
                 if ours:
-                    await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
+                    # AWS hands a just-released IP straight back — 20 attempts once went
+                    # on two shaped IPs in a ping-pong. Keep it until the swap ends.
+                    held.append(cand["name"])
+                    if len(held) > AWS_HOLD_MAX:
+                        await asyncio.to_thread(aws_release_static_ip, acc, region, held.pop(0))
                 continue
             seen.add(cand["ip"])
             touched.add(cand["ip"])
@@ -17023,7 +17046,12 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
                 await asyncio.sleep(settle)
                 status, _ = await asyncio.to_thread(check_front_status, cand["ip"], user, pwd)
             if status == "ok":
-                res["tried"].append((cand["ip"], "рабочий"))
+                sv = await swap_shape_verdict(cand["ip"], say, attempt)
+                if sv == "shaped":
+                    res["tried"].append((cand["ip"], "шейпинг (проверка скорости)"))
+                    bl_add(cand["ip"], "shaping", label)
+                    continue
+                res["tried"].append((cand["ip"], "рабочий" + ("" if sv == "clean" else ", скорость не проверена")))
                 res["ok"] = True
                 return res
             if status == "front_down":
@@ -17041,6 +17069,11 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
         res["error"] = f"сбой: {_aws_err(e)}"
         return res
     finally:
+        for hn in held:
+            try:
+                await asyncio.to_thread(aws_release_static_ip, acc, region, hn)
+            except Exception:
+                pass
         aws_swapping.discard(key)
         aws_swapping_ips.difference_update(touched)
         _aws_log_add({"ts": int(started), "dur": int(time.time() - started), "label": label,
@@ -18635,7 +18668,12 @@ async def aeza_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fa
                 await asyncio.sleep(AEZA_SETTLE_S * 3)
                 status, _ = await asyncio.to_thread(check_front_status, new_ip, user, pwd)
             if status == "ok":
-                res["tried"].append((new_ip, "рабочий"))
+                sv = await swap_shape_verdict(new_ip, say, attempt)
+                if sv == "shaped":
+                    res["tried"].append((new_ip, "шейпинг (проверка скорости)"))
+                    bl_add(new_ip, "shaping", label)
+                    continue
+                res["tried"].append((new_ip, "рабочий" + ("" if sv == "clean" else ", скорость не проверена")))
                 res["ok"] = True
                 return res
             if status == "front_down":
@@ -20858,6 +20896,34 @@ def ipc_check(ip: str) -> tuple:
     return ipc_parse(out)
 
 
+async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
+    """After a hosting swap gave `ip` and the ping check passed: is it shaped
+    already (someone else's shaped IP from the AWS pool)? -> "shaped" |
+    "clean" | "skip" (check off) | "unknown" (check failed: take the IP)."""
+    st = _shp_load()
+    if not st.get("ipc_on", True):
+        return "skip"
+    try:
+        mbps, err = await asyncio.wait_for(asyncio.to_thread(ipc_check, ip), timeout=60)
+    except Exception as ex:
+        mbps, err = None, f"{type(ex).__name__}"
+    thr = st.get("threshold", 1.5)
+    pre = f"[{attempt}] " if attempt else ""
+    if say:
+        try:
+            if mbps is None:
+                await say(f"{pre}⚠️ {ip}: скорость не проверена ({err}) — беру")
+            elif mbps < thr:
+                await say(f"{pre}🐌 {ip}: {mbps:.1f} Мбит/с — уже шейпнутый, дальше...")
+            else:
+                await say(f"{pre}✅ {ip}: {mbps:.1f} Мбит/с — без шейпинга")
+        except Exception:
+            pass
+    if mbps is None:
+        return "unknown"
+    return "shaped" if mbps < thr else "clean"
+
+
 async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
     st = _shp_load()
     cn = st.get("ipc_router") or "ASTU"
@@ -20883,6 +20949,8 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     kb = [r[1] for r in rows]
     lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · ⏳ меняется у хостинга")
     kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
+    kb.append([InlineKeyboardButton("✅ Проверять новые IP при замене" if st.get("ipc_on", True)
+                                    else "❌ Новые IP при замене не проверяются", callback_data="ipc_toggle")])
     kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
     await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
