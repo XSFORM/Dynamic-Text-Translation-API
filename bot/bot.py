@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.21"
+BOT_VERSION = "HYBRID OVPN+RR v2.22"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8089,6 +8089,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aws_add_receive(update, context); return
     if context.user_data.get('await_aeza'):
         await aeza_receive(update, context); return
+    if context.user_data.get('await_lim'):
+        await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
         await myip_receive(update, context); return
     if context.user_data.get('await_aws_regions'):
@@ -9689,6 +9691,34 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await host_menu(update, context, f"{name} — ещё в разработке.")
     elif data == 'aws_menu':
         await aws_menu(update, context)
+    # --- Лимиты скорости ---
+    elif data == 'lim_menu':
+        await lim_menu(update, context)
+    elif data.startswith('lim_g:'):
+        await lim_group_menu(update, context, data.split(':', 1)[1])
+    elif data.startswith('lim_gs:'):
+        _p = data.split(':')
+        try:
+            _k = int(_p[2])
+        except (IndexError, ValueError):
+            _k = -1
+        if len(_p) == 3 and _k in LIMIT_CHOICES and _p[1] in load_ip_groups():
+            await lim_group_set(update, context, _p[1], _k)
+        else:
+            await lim_menu(update, context)
+    elif data == 'lim_r':
+        await lim_router_start(update, context)
+    elif data == 'lim_clear':
+        await lim_clear(update, context, False)
+    elif data == 'lim_clearyes':
+        await lim_clear(update, context, True)
+    elif data == 'shp_thr':
+        st = _shp_load()
+        cur = st.get("threshold", 1.5)
+        st["threshold"] = SHAPING_THRESHOLDS[(SHAPING_THRESHOLDS.index(cur) + 1) % len(SHAPING_THRESHOLDS)] \
+            if cur in SHAPING_THRESHOLDS else SHAPING_THRESHOLDS[0]
+        _shp_save(st)
+        await shp_menu(update, context)
     # --- Мой IP ---
     elif data == 'myip_menu':
         await myip_menu(update, context)
@@ -15281,7 +15311,7 @@ HELP_TEXT = f"""
   (нужны SSH-доступы для проверки).
 
   🐌 Шейпинг (Группы IP → «Шейпинг»): раз в
-  10/20/30/60 мин лёгкий UDP-замер (~6 МБ) самого
+  10/20/30/60 мин лёгкий UDP-замер (~2 МБ) самого
   свободного роутера каждой группы и каждого
   провайдера. Ниже 1.5 Мбит/с при свободном CPU
   два раза подряд = шейпинг → уведомление с
@@ -15423,6 +15453,28 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
   останется, и каждый новый IP будет
   выглядеть заблокированным — сгорят все 20
   попыток.
+
+═══════════════════════
+   🐢 ЛИМИТЫ СКОРОСТИ (Группы IP → 🐢)
+═══════════════════════
+
+Свой потолок скорости на каждый ключ (на весь
+дом), чтобы IP не попадал под шейпинг
+фаервола. Делается на сервере OpenVPN (tc):
+скачивание и отдача. Роутеры не трогаются.
+  👥 Лимит группы — для всех её роутеров
+    (1 / 2 / 3 / 5 Мбит/с или без лимита).
+  ✏️ Лимит роутеру — «pop 2», «pop 0» (без
+    лимита, даже если у группы есть), «pop -»
+    (снова как у группы). Важнее группы.
+  🧹 Снять все лимиты.
+Бот раз в минуту проверяет, что лимиты на
+месте (после перезапуска OpenVPN они
+слетают), и ставит заново.
+Замер шейпинга и спидтест идут мимо лимита —
+они меряют линию, а не наш потолок.
+Замер шейпинга теперь мягче: 3 Мбит/с вместо
+8; порог «📉» в меню шейпинга: 1.5 / 1 / 0.8.
 
 ═══════════════════════
    📍 МОЙ IP (Сеть → 📍 Мой IP)
@@ -19458,6 +19510,320 @@ async def myip_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =====================================================================
+#  SPEED LIMIT — our own cap per key (router), below the firewall trigger
+# =====================================================================
+# Theory under test: the TM firewall shapes a front IP when it sees bursts
+# on it. Capping every router of a group (say 1 Мбит/с for the whole house)
+# may keep the IP under that trigger. Done on the OpenVPN server with tc:
+#   download — HTB on the server's tun (egress, matched by client dst IP),
+#   upload   — tun ingress redirected to an ifb device (matched by src IP).
+# The shaping probe and the speed test (UDP to port SPEED_UDP_PORT) bypass
+# the cap, so they still measure the line, not our limit.
+# Limits: per group (all its routers) and per router (overrides the group).
+LIMIT_FILE = "/root/monitor_bot/speed_limits.json"
+LIMIT_CHOICES = (0, 1000, 2000, 3000, 5000)     # kbit/s; 0 = no limit
+LIMIT_IFB = "ifb_rr"
+LIMIT_CHECK_S = 60
+_lim_applied = {"sig": None, "dev": "", "n": 0, "up": None, "err": ""}
+
+
+def lim_load() -> dict:
+    try:
+        with open(LIMIT_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d.setdefault("groups", {})
+    d.setdefault("routers", {})
+    return d
+
+
+def lim_save(d: dict):
+    atomic_write(LIMIT_FILE, json.dumps(d, ensure_ascii=False))
+
+
+def lim_fmt(kbit) -> str:
+    kbit = int(kbit or 0)
+    if not kbit:
+        return "без лимита"
+    return f"{kbit / 1000:g} Мбит/с"
+
+
+def _ipp_map() -> dict:
+    out = {}
+    try:
+        with open(IPP_FILE) as f:
+            for line in f:
+                p = line.strip().split(",")
+                if len(p) >= 2 and p[0] and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", p[1]):
+                    out[p[0]] = p[1]
+    except Exception:
+        pass
+    return out
+
+
+def lim_router_kbit(cn: str, d: dict = None, groups: dict = None) -> tuple:
+    """(kbit, source) for one router: its own override, else its group's."""
+    d = d or lim_load()
+    if cn in d["routers"]:
+        return int(d["routers"][cn] or 0), "роутер"
+    gid = ip_group_of(cn, groups if groups is not None else load_ip_groups())
+    if gid and int(d["groups"].get(gid) or 0):
+        return int(d["groups"][gid]), "группа"
+    return 0, ""
+
+
+def lim_effective() -> dict:
+    """{vpn_ip: (cn, kbit)} for every router with a limit."""
+    d, groups, ipp = lim_load(), load_ip_groups(), _ipp_map()
+    out = {}
+    for cn in load_routers():
+        kbit, _src = lim_router_kbit(cn, d, groups)
+        ip = ipp.get(cn)
+        if kbit and ip:
+            out[ip] = (cn, kbit)
+    return out
+
+
+def _lim_tun_dev(ips) -> str:
+    """The server's tun interface: the one whose address shares the /24 of
+    the client IPs (10.9.0.1 for 10.9.0.x)."""
+    try:
+        out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return ""
+    nets = {".".join(ip.split(".")[:3]) for ip in ips} or {"10.9.0"}
+    for line in out.splitlines():
+        m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+)\.\d+/", line)
+        if m and m.group(1).startswith("tun") and m.group(2) in nets:
+            return m.group(1)
+    return ""
+
+
+def lim_commands(dev: str, eff: dict) -> list:
+    """tc commands that rebuild the whole setup (download + upload). Empty
+    eff = only the clean-up."""
+    cmds = [f"tc qdisc del dev {dev} root", f"tc qdisc del dev {dev} ingress",
+            f"tc qdisc del dev {LIMIT_IFB} root"]
+    if not eff:
+        return cmds
+    probe = f"match ip protocol 17 0xff match ip dport {SPEED_UDP_PORT} 0xffff"
+    cmds += [f"tc qdisc add dev {dev} root handle 1: htb default 1",
+             f"tc class add dev {dev} parent 1: classid 1:1 htb rate 10gbit",
+             f"tc filter add dev {dev} parent 1: protocol ip prio 1 u32 {probe} flowid 1:1"]
+    up = [f"modprobe ifb",
+          f"ip link add {LIMIT_IFB} type ifb",
+          f"ip link set {LIMIT_IFB} up",
+          f"tc qdisc add dev {dev} handle ffff: ingress",
+          f"tc filter add dev {dev} parent ffff: protocol ip u32 match u32 0 0 "
+          f"action mirred egress redirect dev {LIMIT_IFB}",
+          f"tc qdisc add dev {LIMIT_IFB} root handle 1: htb default 1",
+          f"tc class add dev {LIMIT_IFB} parent 1: classid 1:1 htb rate 10gbit"]
+    for n, (ip, (_cn, kbit)) in enumerate(sorted(eff.items()), start=10):
+        cls = f"1:{n:x}"
+        shape = f"htb rate {kbit}kbit ceil {kbit}kbit burst 16k cburst 16k"
+        cmds += [f"tc class add dev {dev} parent 1: classid {cls} {shape}",
+                 f"tc qdisc add dev {dev} parent {cls} fq_codel",
+                 f"tc filter add dev {dev} parent 1: protocol ip prio 10 u32 match ip dst {ip}/32 flowid {cls}"]
+        up += [f"tc class add dev {LIMIT_IFB} parent 1: classid {cls} {shape}",
+               f"tc qdisc add dev {LIMIT_IFB} parent {cls} fq_codel",
+               f"tc filter add dev {LIMIT_IFB} parent 1: protocol ip prio 10 u32 match ip src {ip}/32 flowid {cls}"]
+    return cmds + up
+
+
+def lim_apply(force: bool = False) -> dict:
+    """Blocking. Bring tc in line with the limits; skip if already applied
+    and still present. Returns the status dict."""
+    eff = lim_effective()
+    dev = _lim_tun_dev(list(_ipp_map().values()))
+    sig = (dev, tuple(sorted((ip, k) for ip, (_c, k) in eff.items())))
+    present = True
+    if dev and eff:
+        try:
+            qd = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True,
+                                text=True, timeout=10).stdout
+            present = "htb 1:" in qd
+        except Exception:
+            present = False
+    if not force and sig == _lim_applied["sig"] and present:
+        return _lim_applied
+    if not dev:
+        _lim_applied.update(sig=None, dev="", n=0, up=None, err="не найден tun-интерфейс OpenVPN")
+        return _lim_applied
+    errs, up_ok = [], True
+    for c in lim_commands(dev, eff):
+        try:
+            r = subprocess.run(c.split(), capture_output=True, text=True, timeout=15)
+            rc, err = r.returncode, (r.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as ex:   # e.g. no modprobe binary
+            rc, err = 1, str(ex)
+        # fq_codel only smooths the queue inside a class; without it (older
+        # kernel) HTB still caps the rate — not an error worth reporting
+        if rc != 0 and " del " not in f" {c} " and "ip link add" not in c and c != "modprobe ifb" \
+                and not c.endswith(" fq_codel"):
+            errs.append(f"{c.split(' dev ')[0]}: {err[:80]}")
+            if LIMIT_IFB in c or "ingress" in c or "mirred" in c:
+                up_ok = False
+    _lim_applied.update(sig=sig, dev=dev, n=len(eff), up=(up_ok if eff else None),
+                        err="; ".join(errs[:3]))
+    return _lim_applied
+
+
+async def lim_watch(app):
+    """The tun device is recreated whenever OpenVPN restarts, and with it the
+    tc setup is gone: re-check every minute and rebuild when needed."""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await asyncio.to_thread(lim_apply)
+        except Exception as ex:
+            logger.warning("lim_watch: %s", ex)
+        await asyncio.sleep(LIMIT_CHECK_S)
+
+
+# --- UI ---
+
+def _lim_status_line() -> str:
+    a = _lim_applied
+    if a.get("err") and not a.get("n"):
+        return f"⚠️ {escape(a['err'])}"
+    if not a.get("n"):
+        return "Сейчас ограничений нет."
+    up = {True: "скачивание и отдача", False: "⚠️ только скачивание (отдача не ограничивается)",
+          None: ""}[a.get("up")]
+    s = f"✅ Ограничено ключей: <b>{a['n']}</b> · {a.get('dev')} · {up}"
+    if a.get("err"):
+        s += f"\n⚠️ {escape(a['err'])}"
+    return s
+
+
+async def lim_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    await asyncio.to_thread(lim_apply)
+    d, groups = lim_load(), load_ip_groups()
+    lines = ["🐢 <b>Лимиты скорости</b> (на весь дом, на каждый ключ)", "",
+             _lim_status_line(), ""]
+    if note:
+        lines += [note, ""]
+    for gid, g in sorted(groups.items()):
+        lines.append(f"👥 {escape(g.get('name', gid))}: {lim_fmt(d['groups'].get(gid))}")
+    if d["routers"]:
+        lines.append("")
+        lines.append("Свои лимиты у роутеров (важнее группы):")
+        lines += [f"  • {escape(cn)}: {lim_fmt(k)}" for cn, k in sorted(d["routers"].items())]
+    lines += ["", "<i>Замер шейпинга и спидтест идут мимо лимита — они меряют линию.</i>"]
+    kb = [[InlineKeyboardButton(f"👥 {g.get('name', gid)} · {lim_fmt(d['groups'].get(gid))}",
+                                callback_data=f"lim_g:{gid}")] for gid, g in sorted(groups.items())]
+    kb.append([InlineKeyboardButton("✏️ Лимит роутеру", callback_data="lim_r")])
+    if d["groups"] or d["routers"]:
+        kb.append([InlineKeyboardButton("🧹 Снять все лимиты", callback_data="lim_clear")])
+    kb.append([InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")])
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def lim_group_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    g = load_ip_groups().get(gid)
+    if not g:
+        await lim_menu(update, context)
+        return
+    cur = int(lim_load()["groups"].get(gid) or 0)
+    kb = [[InlineKeyboardButton(("✅ " if k == cur else "") + lim_fmt(k), callback_data=f"lim_gs:{gid}:{k}")]
+          for k in LIMIT_CHOICES]
+    kb.append([InlineKeyboardButton("◀️ Лимиты", callback_data="lim_menu")])
+    await safe_edit_text(update.callback_query, context,
+        f"🐢 Лимит для группы <b>{escape(g.get('name', gid))}</b> ({len(g.get('routers', []))} роут.)\n"
+        f"Каждый роутер группы — не быстрее выбранного (скачивание и отдача).",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def lim_group_set(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str, kbit: int):
+    d = lim_load()
+    if kbit:
+        d["groups"][gid] = kbit
+    else:
+        d["groups"].pop(gid, None)
+    lim_save(d)
+    await asyncio.to_thread(lim_apply, True)
+    name = load_ip_groups().get(gid, {}).get("name", gid)
+    await lim_menu(update, context, f"👥 {escape(name)}: {lim_fmt(kbit)}")
+
+
+async def lim_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_lim'] = True
+    await safe_edit_text(update.callback_query, context,
+        "✏️ <b>Лимит роутеру</b>\n\nИмя и скорость в Мбит/с через пробел, можно несколько строк:\n"
+        "<code>pop 2</code> — 2 Мбит/с\n<code>pop 0</code> — без лимита, даже если у группы есть\n"
+        "<code>pop -</code> — убрать свой лимит (действует лимит группы)",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="lim_menu")]]))
+
+
+def lim_parse_router_lines(text: str, routers: dict) -> tuple:
+    """-> (changes {cn: kbit or None}, errors [str])."""
+    by_lc = {cn.lower(): cn for cn in routers}
+    ch, errs = {}, []
+    for line in text.splitlines():
+        p = line.split()
+        if not p:
+            continue
+        if len(p) != 2:
+            errs.append(f"«{line.strip()}» — нужно: имя скорость")
+            continue
+        cn = by_lc.get(p[0].lower())
+        if not cn:
+            errs.append(f"нет роутера «{p[0]}»")
+            continue
+        if p[1] == "-":
+            ch[cn] = None
+            continue
+        try:
+            v = float(p[1].replace(",", "."))
+        except ValueError:
+            errs.append(f"«{p[1]}» — не число")
+            continue
+        if not 0 <= v <= 1000:
+            errs.append(f"{cn}: скорость 0–1000 Мбит/с")
+            continue
+        ch[cn] = int(round(v * 1000))
+    return ch, errs
+
+
+async def lim_router_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_lim', None)
+    ch, errs = lim_parse_router_lines(update.message.text or "", load_routers())
+    d = lim_load()
+    for cn, k in ch.items():
+        if k is None:
+            d["routers"].pop(cn, None)
+        else:
+            d["routers"][cn] = k
+    if ch:
+        lim_save(d)
+        await asyncio.to_thread(lim_apply, True)
+    lines = [f"✅ {escape(cn)}: " + ("лимит группы" if k is None else lim_fmt(k)) for cn, k in ch.items()]
+    lines += [f"⚠️ {escape(e)}" for e in errs]
+    await update.message.reply_text("\n".join(lines) or "Ничего не изменено.", parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🐢 Лимиты", callback_data="lim_menu")]]))
+
+
+async def lim_clear(update: Update, context: ContextTypes.DEFAULT_TYPE, confirmed: bool):
+    if not confirmed:
+        await safe_edit_text(update.callback_query, context,
+            "🧹 Снять ВСЕ лимиты скорости (группы и роутеры)?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Да, снять", callback_data="lim_clearyes")],
+                [InlineKeyboardButton("◀️ Нет", callback_data="lim_menu")]]))
+        return
+    lim_save({"groups": {}, "routers": {}})
+    await asyncio.to_thread(lim_apply, True)
+    await lim_menu(update, context, "🧹 Все лимиты сняты.")
+
+
+# =====================================================================
 #  AUTO IP — menu & handlers
 # =====================================================================
 async def auto_ip_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -19913,12 +20279,14 @@ def _ipg_text_kb(gid: str):
     text = (f"👥 <b>Группа {escape(g.get('name', gid))}</b>\n\n"
             f"IP: <code>{escape(g.get('ip') or 'не задан')}</code>\n"
             f"Файл: <code>current_vpn_ip_g_{gid}.txt</code>\n"
-            f"Роутеров: <b>{len(g.get('routers', []))}</b>\n" +
+            f"Роутеров: <b>{len(g.get('routers', []))}</b>\n"
+            f"Лимит скорости: <b>{lim_fmt(lim_load()['groups'].get(gid))}</b>\n" +
             ("\n".join(rlines) if rlines else "  <i>пусто</i>"))
     kb = [
         [InlineKeyboardButton("☑️ Роутеры группы", callback_data=f'ipg_sel:{gid}')],
         [InlineKeyboardButton("🌐 Сменить IP группы", callback_data=f'ipg_ip:{gid}')],
         [InlineKeyboardButton("🔁 Применить на роутеры", callback_data=f'ipg_push:{gid}')],
+        [InlineKeyboardButton(f"🐢 Лимит: {lim_fmt(lim_load()['groups'].get(gid))}", callback_data=f'lim_g:{gid}')],
         [InlineKeyboardButton("🗑 Удалить группу", callback_data=f'ipg_del:{gid}')],
         [InlineKeyboardButton("◀️ Группы", callback_data='ipg_menu')],
     ]
@@ -19942,6 +20310,7 @@ async def ipg_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("<i>Групп пока нет.</i>")
     kb.append([InlineKeyboardButton("➕ Создать группу", callback_data='ipg_new')])
     kb.append([InlineKeyboardButton("🐌 Шейпинг: наблюдение и журнал", callback_data='shp_menu')])
+    kb.append([InlineKeyboardButton("🐢 Лимиты скорости", callback_data='lim_menu')])
     kb.append([InlineKeyboardButton("🔁 Прописать источник IP всем онлайн", callback_data='ipg_push_every')])
     kb.append([InlineKeyboardButton("◀️ Авто IP", callback_data='aip_menu')])
     await safe_edit_text(q, context, "\n".join(lines), parse_mode="HTML",
@@ -20206,7 +20575,8 @@ async def ipg_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: st
 # what actually triggers the shaping.
 SHAPING_FILE = "/root/monitor_bot/shaping.json"
 SHAPING_LOG_FILE = "/root/monitor_bot/shaping_log.json"
-SHAPING_PROBE_MBPS = 8      # enough to tell 0.7 from 5+, ~6 MB per probe
+SHAPING_PROBE_MBPS = 3      # enough to tell shaped 0.6 from a free line; a softer burst (was 8)
+SHAPING_THRESHOLDS = (1.5, 1.0, 0.8)
 SHAPING_PROBE_S = 4
 SHAPING_PROBE_WARMUP = 2
 SHAPING_INTERVALS = (10, 20, 30, 60)
@@ -20627,7 +20997,7 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     st = _shp_load()
     lines = ["🐌 <b>Наблюдение за шейпингом</b>\n",
-             f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~6 МБ) самого свободного "
+             f"Раз в <b>{st['interval']} мин</b> лёгкий замер (~2 МБ) самого свободного "
              f"роутера каждой группы и каждого провайдера. Ниже {st['threshold']} Мбит/с "
              f"при свободном CPU = медленно; "
              + ("один раз = шейпинг.\n" if st.get("confirm") == 1 else
@@ -20662,6 +21032,7 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
          if _shp_pause_text(st) else
          [InlineKeyboardButton("⏸ Пауза автозамены на…", callback_data="shp_pause")]
          if st["auto_replace"] else []),
+        [InlineKeyboardButton(f"📉 Порог: {st['threshold']} Мбит/с", callback_data="shp_thr")],
         [InlineKeyboardButton(f"⏱ Интервал: {st['interval']} мин", callback_data="shp_int"),
          InlineKeyboardButton(f"✅ Подтверждение: {1 if st.get('confirm') == 1 else 2} замер"
                               + ("" if st.get("confirm") == 1 else "а"), callback_data="shp_confirm")],
@@ -20698,7 +21069,7 @@ async def shp_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     n_on = sum(1 for t in _shp_targets() if t[0] not in off)
     await safe_edit_text(q, context,
         f"☑️ <b>Что наблюдать</b>\n\nОтмечено: <b>{n_on}</b>. Каждая отмеченная строка — "
-        f"один лёгкий замер (~6 МБ) раз в {st['interval']} мин.\n"
+        f"один лёгкий замер (~2 МБ) раз в {st['interval']} мин.\n"
         f"<i>Новые группы наблюдаются сразу, пока их не снять.</i>",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -25348,6 +25719,7 @@ def main():
     loop.create_task(aws_account_watch(app))
     loop.create_task(aeza_account_watch(app))
     loop.create_task(myip_monitor(app))
+    loop.create_task(lim_watch(app))
     loop.create_task(oui_updater(app))
     app.run_polling()
 
