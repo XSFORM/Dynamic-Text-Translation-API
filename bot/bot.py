@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.27"
+BOT_VERSION = "HYBRID OVPN+RR v2.28"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -16503,8 +16503,19 @@ def aws_allocate_static_ip(acc: dict, region: str, name: str) -> tuple:
     try:
         c = _ls_client(acc, region)
         c.allocate_static_ip(staticIpName=name)
-        ip = c.get_static_ip(staticIpName=name)["staticIp"].get("ipAddress", "")
-        return True, ip
+        # AWS can answer before the address is assigned: an empty IP once got
+        # attached and written into the pool (serdar lost its address)
+        ip = ""
+        for _ in range(8):
+            ip = c.get_static_ip(staticIpName=name)["staticIp"].get("ipAddress", "")
+            if ip:
+                return True, ip
+            time.sleep(2)
+        try:
+            c.release_static_ip(staticIpName=name)
+        except Exception:
+            pass
+        return False, "AWS не выдал адрес для нового IP"
     except Exception as e:
         return False, _aws_err(e)
 
@@ -16981,7 +16992,7 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
                 res["error"] = f"AWS: {statics}"
                 return res
             attached = next((s for s in statics if s["attached_to"] == instance), None)
-            spare = next((s for s in statics if not s["attached_to"]
+            spare = next((s for s in statics if not s["attached_to"] and s["ip"]
                           and s["name"] not in skip_names), None)
             ours = False
             if spare:
@@ -17001,6 +17012,11 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
                 cand, ours = {"name": name, "ip": ip, "attached_to": None}, True
                 await say(f"[{attempt}] 📦 Заказан {ip}")
 
+            if not cand["ip"]:   # never attach an address we can't see
+                skip_names.add(cand["name"])
+                if ours:
+                    await asyncio.to_thread(aws_release_static_ip, acc, region, cand["name"])
+                continue
             why = bl_hit(cand["ip"]) or ("уже был в этой замене" if cand["ip"] in seen else "")
             if why:
                 res["tried"].append((cand["ip"], why))
@@ -17081,6 +17097,51 @@ async def aws_swap_ip(old_ip: str, reason: str, progress=None, force: bool = Fal
                       "reason": reason, "old": old_ip, "new": res["new_ip"], "ok": res["ok"],
                       "skipped": res["skipped"], "attempts": res["attempts"],
                       "tried": res["tried"], "error": res["error"]})
+
+
+def aws_repair_empty_ips() -> list:
+    """Pool entries left with an empty IP (an AWS answer without an address):
+    read the address the server really has and put it back. Not through
+    pool_replace_ip("") — an empty old IP would also match empty ISP/RR
+    files. A group with routers and no IP gets it only when it is the only
+    such group; otherwise the admin is told to pick by hand.
+    Returns [(label, ip, group name or "")]."""
+    fixed = []
+    pool = load_ip_pool()
+    for e in pool:
+        if e.get("ip") or not e.get("aws"):
+            continue
+        link = e["aws"]
+        acc = aws_account(link.get("account"))
+        if not acc:
+            continue
+        ok, statics = aws_list_static_ips(acc, link["region"])
+        if not ok:
+            continue
+        att = next((x for x in statics if x["attached_to"] == link["instance"] and x["ip"]), None)
+        if not att or any(x.get("ip") == att["ip"] for x in pool):
+            continue
+        ip = att["ip"]
+        e["ip"] = ip
+        save_ip_pool(pool)
+        _pool_set_static_name(ip, att["name"])
+        servers = load_gost_servers()
+        if "" in servers and ip not in servers:
+            servers[ip] = servers.pop("")
+            save_gost_servers(servers)
+        gname = ""
+        groups = load_ip_groups()
+        empty = [gid for gid, g in groups.items() if not g.get("ip") and g.get("routers")]
+        if len(empty) == 1:
+            gid = empty[0]
+            groups[gid]["ip"] = ip
+            groups[gid]["ip_since"] = time.time()
+            save_ip_groups(groups)
+            atomic_write(ip_group_file(gid), ip + "\n")
+            gname = groups[gid].get("name", gid)
+        rr_append_history(f"POOL: '' -> {ip} (AWS: восстановлен пустой IP{', группа ' + gname if gname else ''})")
+        fixed.append((e.get("label", ""), ip, gname))
+    return fixed
 
 
 def aws_result_text(res: dict) -> str:
@@ -21170,6 +21231,14 @@ async def shaping_watch(app):
                 "▶️ <b>Шейпинг: пауза закончилась</b> — автозамена IP снова работает. "
                 "Шейпнутые за паузу IP будут заменены после подтверждения замером.",
                 parse_mode="HTML")
+        try:
+            for lb, ip, gname in await asyncio.to_thread(aws_repair_empty_ips):
+                await admin_notify(app.bot, ADMIN_ID,
+                    f"🛠 <b>AWS: восстановлен IP</b> ({escape(lb)}) → <code>{ip}</code>\n"
+                    f"В пуле был пустой адрес. " + (f"Группа {escape(gname)} переведена на него."
+                    if gname else "Проверь группы без IP и назначь вручную."), parse_mode="HTML")
+        except Exception as e:
+            logger.warning("aws_repair_empty_ips: %s", e)
         try:
             shp_swap_marked_free()
         except Exception as e:
