@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.24"
+BOT_VERSION = "HYBRID OVPN+RR v2.25"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -15483,7 +15483,7 @@ AWS Lightsail заменяется новым на ТОМ ЖЕ
 фаервола. Делается на сервере OpenVPN (tc):
 скачивание и отдача. Роутеры не трогаются.
   👥 Лимит группы — для всех её роутеров
-    (1 / 2 / 3 / 5 Мбит/с или без лимита).
+    (1 / 1.5 / 2 / 3 / 5 Мбит/с или без лимита).
   ✏️ Лимит роутеру — «pop 2», «pop 0» (без
     лимита, даже если у группы есть), «pop -»
     (снова как у группы). Важнее группы.
@@ -15972,8 +15972,8 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
     if isp_label in ISP_LIST:
         ordered = _prefer_shared(ordered, isp_label)
     for entry in ordered:
-        if host_is_swapping(entry["ip"]):
-            continue   # its server is getting a new address right now
+        if ip_unfit_spare(entry["ip"]):
+            continue   # its server is getting a new address, or the IP was shaped lately
         alt_ok = await asyncio.to_thread(
             ping_via_ssh, entry["ip"],
             entry["ssh_user"], entry["ssh_pass"],
@@ -15994,7 +15994,7 @@ def _group_spare_candidates(pool: list, exclude_gid: str) -> list:
             busy.add(g["ip"])
     spare = [e for e in pool if e.get("isp") == "grp" and e["ip"] not in busy]
     shared = [e for e in pool if e.get("isp", "all") == "all" and e["ip"] not in busy]
-    return [e for e in spare + shared if not host_is_swapping(e["ip"])]
+    return [e for e in spare + shared if not ip_unfit_spare(e["ip"])]
 
 
 async def _auto_ip_check_groups(app, pool: list):
@@ -18785,6 +18785,45 @@ def host_is_swapping(ip: str) -> bool:
     return aws_is_swapping(ip) or aeza_is_swapping(ip) or ip in shp_swap_pending
 
 
+# Shaped IPs that are still in the pool (the hosting swap failed, is paused,
+# or the server is not on AWS/Aeza) used to be handed out again as «free
+# spares»: 52.28.216.75 went Gowher -> Guwanc09 -> Mahri07, shaped each time.
+# Remember them for SHAPED_MEMORY_S; a new address on the server is a new IP.
+SHAPED_IPS_FILE = "/root/monitor_bot/shaped_ips.json"
+SHAPED_MEMORY_S = 6 * 3600
+
+
+def _shaped_load() -> dict:
+    try:
+        with open(SHAPED_IPS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def shp_mark_shaped(ip: str):
+    d = {k: v for k, v in _shaped_load().items() if time.time() - v < SHAPED_MEMORY_S}
+    d[ip] = time.time()
+    atomic_write(SHAPED_IPS_FILE, json.dumps(d))
+
+
+def shp_unmark_shaped(ip: str):
+    d = _shaped_load()
+    if d.pop(ip, None) is not None:
+        atomic_write(SHAPED_IPS_FILE, json.dumps(d))
+
+
+def shp_recently_shaped(ip: str) -> bool:
+    ts = _shaped_load().get(ip)
+    return bool(ts) and time.time() - ts < SHAPED_MEMORY_S
+
+
+def ip_unfit_spare(ip: str) -> bool:
+    """Not to be handed out as a spare: being swapped, or shaped lately."""
+    return host_is_swapping(ip) or shp_recently_shaped(ip)
+
+
 def host_swap_bg(ip: str, reason: str) -> bool:
     return aws_swap_bg(ip, reason) or aeza_swap_bg(ip, reason)
 
@@ -19567,7 +19606,7 @@ async def myip_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # the cap, so they still measure the line, not our limit.
 # Limits: per group (all its routers) and per router (overrides the group).
 LIMIT_FILE = "/root/monitor_bot/speed_limits.json"
-LIMIT_CHOICES = (0, 1000, 2000, 3000, 5000)     # kbit/s; 0 = no limit
+LIMIT_CHOICES = (0, 1000, 1500, 2000, 3000, 5000)     # kbit/s; 0 = no limit
 LIMIT_IFB = "ifb_rr"
 LIMIT_CHECK_S = 60
 _lim_applied = {"sig": None, "dev": "", "n": 0, "up": None, "err": ""}
@@ -20516,6 +20555,8 @@ def _ipg_ip_choices(gid: str) -> list:
             text, free, rank = f"◀️ {ip} · {label} · сейчас у этой группы", False, 3
         elif host_is_swapping(ip):
             text, free, rank = f"⏳ {ip} · {label} · идёт замена IP", False, 4
+        elif shp_recently_shaped(ip):
+            text, free, rank = f"🐌 {ip} · {label} · шейпнут недавно", False, 4
         elif who:
             text, free, rank = f"🔒 {ip} · {label} · {', '.join(who)}", False, 2
         else:
@@ -20921,7 +20962,11 @@ async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
             pass
     if mbps is None:
         return "unknown"
-    return "shaped" if mbps < thr else "clean"
+    if mbps < thr:
+        shp_mark_shaped(ip)
+        return "shaped"
+    shp_unmark_shaped(ip)
+    return "clean"
 
 
 async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
@@ -20941,13 +20986,15 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
             mark, tail, rank = "⏳", "меняется", 2
         elif who:
             mark, tail, rank = "🔒", ", ".join(w.replace("группа ", "") for w in who), 0
+        elif shp_recently_shaped(x["ip"]):
+            mark, tail, rank = "🐌", "шейпнут недавно, не выдаётся", 2
         else:
             mark, tail, rank = "🟢", "свободен", 1
         rows.append((rank, [InlineKeyboardButton(f"{mark} {x['ip']} · {tail} · {x.get('label', '')}",
                                                  callback_data=f"ipc_run:{x['ip']}")]))
     rows.sort(key=lambda r: r[0])      # in use first, then spares, then swapping
     kb = [r[1] for r in rows]
-    lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · ⏳ меняется у хостинга")
+    lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · 🐌 шейпнут недавно (6 ч не выдаётся) · ⏳ меняется")
     kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
     kb.append([InlineKeyboardButton("✅ Проверять новые IP при замене" if st.get("ipc_on", True)
                                     else "❌ Новые IP при замене не проверяются", callback_data="ipc_toggle")])
@@ -20961,6 +21008,8 @@ async def ipc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
     await safe_edit_text(q, context, f"🔬 Проверяю <code>{ip}</code> (~15 с)...", parse_mode="HTML")
     mbps, err = await asyncio.to_thread(ipc_check, ip)
     thr = _shp_load().get("threshold", 1.5)
+    if mbps is not None:
+        (shp_mark_shaped if mbps < thr else shp_unmark_shaped)(ip)
     if mbps is None:
         text = f"⚠️ <code>{ip}</code>: проверка не удалась — {escape(err)}"
     elif mbps < thr:
@@ -21023,6 +21072,8 @@ async def _shp_swap_group_move(gid: str, reason_note: str = "") -> str:
             continue
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok and await swap_shape_verdict(e["ip"]) == "shaped":
+            continue   # a spare that is shaped already — would burn at once
         if ok:
             old = g.get("ip", "")
             g["ip"] = e["ip"]
@@ -21072,10 +21123,12 @@ async def _shp_swap_isp_move(isp: str, shaped: str, reason_note: str = "") -> st
     idx = next((i for i, e in enumerate(isp_pool) if e["ip"] == shaped), -1)
     ordered = _prefer_shared(isp_pool[idx + 1:] + isp_pool[:max(idx, 0)], isp)
     for e in ordered:
-        if e["ip"] == shaped or host_is_swapping(e["ip"]):
+        if e["ip"] == shaped or ip_unfit_spare(e["ip"]):
             continue
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok and await swap_shape_verdict(e["ip"]) == "shaped":
+            continue
         if ok:
             _apply_isp_ip(isp, e["ip"])
             auto_ip_fail_count[isp] = 0
@@ -21187,6 +21240,7 @@ async def _shp_pass(app, st: dict, only=None):
                       "traffic_gb": round(traffic, 2), "routers": len(members),
                       "probes": probes, "action": action})
         st["alerted"][key] = ip
+        shp_mark_shaped(ip)
         st["strikes"][key] = 0
         text = (f"🐌 <b>Шейпинг: {escape(title)}</b> · <code>{ip}</code>\n"
                 f"{escape(pr)}\n"
