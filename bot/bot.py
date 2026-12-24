@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.26"
+BOT_VERSION = "HYBRID OVPN+RR v2.27"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7409,6 +7409,7 @@ def get_main_keyboard():
          InlineKeyboardButton("📡 Роутеры", callback_data='menu_routers')],
         [InlineKeyboardButton("🌐 GOST Серверы", callback_data='gost_menu'),
          InlineKeyboardButton("🔍 Сеть", callback_data='menu_network')],
+        [InlineKeyboardButton("🧮 Пул IP", callback_data='ipc_menu')],
         [InlineKeyboardButton("⚙️ Система", callback_data='menu_system'),
          InlineKeyboardButton("❓ Помощь", callback_data='help')],
     ]
@@ -21011,7 +21012,11 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
     kb.append([InlineKeyboardButton("✅ Проверять новые IP при замене" if st.get("ipc_on", True)
                                     else "❌ Новые IP при замене не проверяются", callback_data="ipc_toggle")])
-    kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
+    n_free = sum(1 for r in rows if r[0] == 1)
+    n_slow = sum(1 for x in load_ip_pool() if shp_recently_shaped(x["ip"]) and not ip_in_use(x["ip"]))
+    lines.insert(1, f"Пул: <b>{len(rows)}</b> · 🟢 свободных <b>{n_free}</b> · 🐌 <b>{n_slow}</b>")
+    kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu"),
+               InlineKeyboardButton("🏠 Меню", callback_data="home")])
     await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
 
