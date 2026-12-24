@@ -20779,7 +20779,7 @@ def _shp_swap_later(ip: str):
 # (default ASTU — always empty) downloads it DIRECTLY, outside its VPN (a
 # /32 route via the WAN gateway for that one IP, removed right after).
 # Shaped IP -> ~0.6 Мбит/с; clean -> the pace we send at.
-IPC_PORT = 18765
+IPC_PORT = 80      # open by default in the Lightsail firewall; iptables fronts DNAT only 443/udp + 1723
 IPC_RATE_MBPS = 4          # enough to tell 0.6 from a free line; ~3 MB per check
 IPC_WINDOW_S = 6
 IPC_SERVER_PY = r'''
