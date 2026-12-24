@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.25"
+BOT_VERSION = "HYBRID OVPN+RR v2.26"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -18819,6 +18819,19 @@ def shp_recently_shaped(ip: str) -> bool:
     return bool(ts) and time.time() - ts < SHAPED_MEMORY_S
 
 
+def shp_swap_marked_free() -> int:
+    """Shaped spares nobody uses (found by a spare check or a manual 🔬 check)
+    get a new address at their hosting — otherwise they just sit 🐌 for 6 h.
+    Returns how many swaps were started."""
+    n = 0
+    pool = {e["ip"] for e in load_ip_pool()}
+    for ip in list(_shaped_load()):
+        if ip in pool and shp_recently_shaped(ip) and not host_is_swapping(ip) \
+                and not ip_in_use(ip) and host_swap_bg(ip, "shaping"):
+            n += 1
+    return n
+
+
 def ip_unfit_spare(ip: str) -> bool:
     """Not to be handed out as a spare: being swapped, or shaped lately."""
     return host_is_swapping(ip) or shp_recently_shaped(ip)
@@ -21073,6 +21086,7 @@ async def _shp_swap_group_move(gid: str, reason_note: str = "") -> str:
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
         if ok and await swap_shape_verdict(e["ip"]) == "shaped":
+            host_swap_bg(e["ip"], "shaping")   # give that spare a fresh address
             continue   # a spare that is shaped already — would burn at once
         if ok:
             old = g.get("ip", "")
@@ -21128,6 +21142,7 @@ async def _shp_swap_isp_move(isp: str, shaped: str, reason_note: str = "") -> st
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
         if ok and await swap_shape_verdict(e["ip"]) == "shaped":
+            host_swap_bg(e["ip"], "shaping")
             continue
         if ok:
             _apply_isp_ip(isp, e["ip"])
@@ -21150,6 +21165,10 @@ async def shaping_watch(app):
                 "▶️ <b>Шейпинг: пауза закончилась</b> — автозамена IP снова работает. "
                 "Шейпнутые за паузу IP будут заменены после подтверждения замером.",
                 parse_mode="HTML")
+        try:
+            shp_swap_marked_free()
+        except Exception as e:
+            logger.warning("shp_swap_marked_free: %s", e)
         if st.get("enabled"):
             try:
                 await _shp_pass(app, st)
