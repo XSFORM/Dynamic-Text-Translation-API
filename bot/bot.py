@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.22"
+BOT_VERSION = "HYBRID OVPN+RR v2.23"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8089,6 +8089,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aws_add_receive(update, context); return
     if context.user_data.get('await_aeza'):
         await aeza_receive(update, context); return
+    if context.user_data.get('await_ipc_router'):
+        await ipc_router_receive(update, context); return
     if context.user_data.get('await_lim'):
         await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
@@ -9712,6 +9714,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await lim_clear(update, context, False)
     elif data == 'lim_clearyes':
         await lim_clear(update, context, True)
+    elif data == 'ipc_menu':
+        await ipc_menu(update, context)
+    elif data.startswith('ipc_run:'):
+        asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
+    elif data == 'ipc_router':
+        await ipc_router_start(update, context)
     elif data == 'shp_thr':
         st = _shp_load()
         cur = st.get("threshold", 1.5)
@@ -20765,6 +20773,151 @@ def _shp_swap_later(ip: str):
         host_swap_bg(ip, "shaping")
 
 
+# --- Check one front IP for shaping BEFORE clients land on it ---
+# A ping says «not blocked» but cannot see shaping. So: the front serves a
+# paced stream for a few seconds on a spare port, and a quiet router in TM
+# (default ASTU — always empty) downloads it DIRECTLY, outside its VPN (a
+# /32 route via the WAN gateway for that one IP, removed right after).
+# Shaped IP -> ~0.6 Мбит/с; clean -> the pace we send at.
+IPC_PORT = 18765
+IPC_RATE_MBPS = 4          # enough to tell 0.6 from a free line; ~3 MB per check
+IPC_WINDOW_S = 6
+IPC_SERVER_PY = r'''
+import os, socket, sys, time
+port, rate = int(sys.argv[1]), float(sys.argv[2]) * 1e6
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("", port)); s.listen(1); s.settimeout(40)
+c, _ = s.accept(); c.settimeout(5); c.recv(4096)
+c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+d = os.urandom(16384); t = time.time(); n = 0
+while time.time() - t < 20:
+    c.sendall(d); n += len(d)
+    w = n * 8 / rate - (time.time() - t)
+    if w > 0:
+        time.sleep(w)
+'''
+
+
+def _ipc_front_cmd() -> str:
+    # The previous server is stopped by its pid file — not pkill -f: the
+    # pattern would match this very shell (its command line holds the name).
+    b64 = base64.b64encode(IPC_SERVER_PY.encode()).decode()
+    return ("[ -f /tmp/rr_ipc.pid ] && kill $(cat /tmp/rr_ipc.pid) 2>/dev/null; "
+            f"echo {b64} | base64 -d > /tmp/rr_ipc_srv.py && "
+            f"(nohup timeout 45 python3 /tmp/rr_ipc_srv.py {IPC_PORT} {IPC_RATE_MBPS} "
+            f">/dev/null 2>&1 & echo $! > /tmp/rr_ipc.pid) ; sleep 1; echo SRV_OK")
+
+
+def _ipc_router_cmd(ip: str) -> str:
+    return (
+        "R=$(ip route | awk '/^default/{print;exit}'); "
+        "A=$(echo \"$R\" | sed -e 's/^default //' -e 's/ proto [a-z]*//' -e 's/ metric [0-9]*//' -e 's/ onlink//'); "
+        "[ -n \"$A\" ] || { echo NOGW; exit 0; }; "
+        "echo \"$A\" | grep -q 'dev tun' && { echo TUNGW; exit 0; }; "
+        f"ip route add {ip}/32 $A 2>/dev/null; rm -f /tmp/rr_ipc; "
+        f"wget -q -O /tmp/rr_ipc http://{ip}:{IPC_PORT}/x 2>/dev/null & P=$!; "
+        "sleep 1; S0=$(wc -c < /tmp/rr_ipc 2>/dev/null || echo 0); "
+        f"sleep {IPC_WINDOW_S}; S1=$(wc -c < /tmp/rr_ipc 2>/dev/null || echo 0); "
+        f"kill $P 2>/dev/null; ip route del {ip}/32 $A 2>/dev/null; rm -f /tmp/rr_ipc; "
+        "echo \"RES $S0 $S1\""
+    )
+
+
+def ipc_parse(out: str):
+    """-> (mbps or None, error text)."""
+    if "NOGW" in out:
+        return None, "у роутера проверки нет маршрута через провайдера"
+    if "TUNGW" in out:
+        return None, "у роутера проверки весь трафик идёт в VPN — прямой замер невозможен"
+    m = re.search(r"RES\s+(\d+)\s+(\d+)", out or "")
+    if not m:
+        return None, "роутер не ответил на замер"
+    s0, s1 = int(m.group(1)), int(m.group(2))
+    if s1 <= 0:
+        return None, "с фронта не пришло ни байта (порт закрыт / перенаправлен iptables?)"
+    return max(0, s1 - s0) * 8 / IPC_WINDOW_S / 1e6, ""
+
+
+def ipc_check(ip: str) -> tuple:
+    """Blocking. (mbps or None, error). Needs the IP in the pool (SSH to the
+    front) and the probe router online."""
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
+    if not e:
+        return None, "IP нет в пуле Авто IP"
+    cn = _shp_load().get("ipc_router") or "ASTU"
+    if cn not in load_routers():
+        return None, f"роутера проверки «{cn}» нет в списке"
+    if cn not in get_online_clients():
+        return None, f"роутер проверки {cn} не в сети"
+    ok, out = ssh_exec(ip, 22, e.get("ssh_user", "root"), e.get("ssh_pass", ""), _ipc_front_cmd())
+    if not ok or "SRV_OK" not in out:
+        return None, f"не удалось запустить отдачу на фронте: {out[:100]}"
+    ok, out = router_ssh_exec(cn, _ipc_router_cmd(ip), IPC_WINDOW_S + 20)
+    if not ok:
+        return None, f"{cn}: {out[:100]}"
+    return ipc_parse(out)
+
+
+async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    st = _shp_load()
+    cn = st.get("ipc_router") or "ASTU"
+    online = cn in get_online_clients()
+    lines = ["🔬 <b>Проверить IP на шейпинг</b>",
+             f"Роутер проверки: <b>{escape(cn)}</b> {'🟢' if online else '🔴 не в сети'}",
+             f"Фронт ~{IPC_WINDOW_S} с отдаёт поток {IPC_RATE_MBPS} Мбит/с на порт {IPC_PORT}, роутер качает "
+             f"его напрямую (мимо VPN). Ниже {st.get('threshold', 1.5)} Мбит/с — IP шейпнутый.", ""]
+    if note:
+        lines += [note, ""]
+    kb = []
+    for x in load_ip_pool():
+        kb.append([InlineKeyboardButton(f"{x['ip']} · {x.get('label', '')}", callback_data=f"ipc_run:{x['ip']}")])
+    kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
+    kb.append([InlineKeyboardButton("◀️ Шейпинг", callback_data="shp_menu")])
+    await safe_edit_text(update.callback_query, context, "\n".join(lines), parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
+    q = update.callback_query
+    await safe_edit_text(q, context, f"🔬 Проверяю <code>{ip}</code> (~15 с)...", parse_mode="HTML")
+    mbps, err = await asyncio.to_thread(ipc_check, ip)
+    thr = _shp_load().get("threshold", 1.5)
+    if mbps is None:
+        text = f"⚠️ <code>{ip}</code>: проверка не удалась — {escape(err)}"
+    elif mbps < thr:
+        text = f"🐌 <code>{ip}</code>: <b>{mbps:.1f} Мбит/с</b> — похоже, IP шейпнутый (порог {thr})."
+    else:
+        text = f"✅ <code>{ip}</code>: <b>{mbps:.1f} Мбит/с</b> — чистый (порог {thr})."
+    e = next((x for x in load_ip_pool() if x["ip"] == ip), {})
+    kb = []
+    if mbps is not None and mbps < thr and (e.get("aws") or e.get("aeza")):
+        kb += aws_swap_buttons(ip, "aip_pgw_")
+    kb.append([InlineKeyboardButton("🔬 Ещё раз", callback_data=f"ipc_run:{ip}")])
+    kb.append([InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")])
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipc_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_ipc_router'] = True
+    await safe_edit_text(update.callback_query, context,
+        "🔬 Имя роутера для проверки IP (лучше пустой, без клиентов), например <code>ASTU</code>:",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="ipc_menu")]]))
+
+
+async def ipc_router_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_ipc_router', None)
+    name = (update.message.text or "").strip()
+    cn = {c.lower(): c for c in load_routers()}.get(name.lower())
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔬 Проверка IP", callback_data="ipc_menu")]])
+    if not cn:
+        await update.message.reply_text(f"Роутера «{escape(name)}» нет.", parse_mode="HTML", reply_markup=kb)
+        return
+    st = _shp_load(); st["ipc_router"] = cn; _shp_save(st)
+    await update.message.reply_text(f"✅ Роутер проверки: <b>{escape(cn)}</b>", parse_mode="HTML", reply_markup=kb)
+
+
 async def _shp_swap_group(gid: str, reason_note: str = "") -> str:
     """Move a group to a spare IP that answers. Returns the new IP or ''.
     Then the shaped address gets a new IP on its AWS server — started only
@@ -21037,6 +21190,7 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton(f"✅ Подтверждение: {1 if st.get('confirm') == 1 else 2} замер"
                               + ("" if st.get("confirm") == 1 else "а"), callback_data="shp_confirm")],
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
+        [InlineKeyboardButton("🔬 Проверить IP на шейпинг", callback_data="ipc_menu")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
     ]
