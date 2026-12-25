@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.36"
+BOT_VERSION = "HYBRID OVPN+RR v2.37"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9986,6 +9986,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ipg_push_all(update, context, data[len('ipg_push:'):])
     elif data.startswith('ipg_ip:'):
         await ipg_ip_menu(update, context, data[len('ipg_ip:'):])
+    elif data.startswith('ipg_unb:'):
+        await ipg_unbind_confirm(update, context, data[len('ipg_unb:'):])
+    elif data.startswith('ipg_unbok:'):
+        await ipg_unbind(update, context, data[len('ipg_unbok:'):])
     elif data.startswith('ipg_ipset:'):
         gid, ip = data[len('ipg_ipset:'):].split(':', 1)
         await ipg_set_ip(q, context, gid, ip)
@@ -17176,7 +17180,8 @@ def aws_repair_empty_ips() -> list:
             save_gost_servers(servers)
         gname = ""
         groups = load_ip_groups()
-        empty = [gid for gid, g in groups.items() if not g.get("ip") and g.get("routers")]
+        empty = [gid for gid, g in groups.items()
+                 if not g.get("ip") and g.get("routers") and not g.get("unbound")]
         if len(empty) == 1:
             gid = empty[0]
             groups[gid]["ip"] = ip
@@ -18401,10 +18406,9 @@ async def aws_account_delete(update: Update, context: ContextTypes.DEFAULT_TYPE,
             lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))})" for e in free]
         if busy:
             lines.append("")
-            lines.append("⚠️ Останутся — на них сейчас сидят:")
+            lines.append("🔄 На них сейчас сидят — бот переведёт их на запасные IP, потом удалит:")
             lines += [f"  • <code>{e['ip']}</code> ({escape(e.get('label', ''))}) — {escape(', '.join(w))}"
                       for e, w in busy]
-            lines.append("Переведите их на другой IP и удалите вручную.")
         if not free and not busy:
             lines.append("Серверов этого аккаунта в пуле нет.")
         lines += ["", "В самом AWS ничего не удаляется — серверы и IP там остаются."]
@@ -18413,14 +18417,49 @@ async def aws_account_delete(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 [InlineKeyboardButton("✅ Да, удалить", callback_data=f"aws_acc_delyes:{acc_id}")],
                 [InlineKeyboardButton("◀️ Нет", callback_data=f"aws_acc:{acc_id}")]]))
         return
+    moved = await aws_account_move_users(q, context, acc_id)
     free, busy = aws_account_purge(acc_id)
     note = f"🗑 Аккаунт {name} удалён из бота."
+    if moved:
+        note += "\n🔄 Переведены: " + "; ".join(moved)
     if free:
         note += "\nУдалены из Авто IP и GOST: " + ", ".join(f"<code>{e['ip']}</code>" for e in free)
     if busy:
-        note += ("\n⚠️ Оставлены (в работе): " +
-                 "; ".join(f"<code>{e['ip']}</code> — {escape(', '.join(w))}" for e, w in busy))
+        note += ("\n⚠️ Оставлены — не нашлось рабочего запасного: " +
+                 "; ".join(f"<code>{e['ip']}</code> — {escape(', '.join(w))}" for e, w in busy) +
+                 "\nПереведите их вручную и удалите в «Авто IP».")
     await aws_menu(update, context, note)
+
+
+async def aws_account_move_users(q, context, acc_id: str) -> list:
+    """Before an account goes: move every group / ISP sitting on its IPs to a
+    spare of another account. Its servers are gone with it — routers left
+    on them would sit on a dead address. Returns lines for the report."""
+    mine = {e["ip"] for e in load_ip_pool() if (e.get("aws") or {}).get("account") == acc_id}
+    if not mine:
+        return []
+    out = []
+    ip_leaving.update(mine)
+    try:
+        for gid, g in list(load_ip_groups().items()):
+            if g.get("ip") in mine:
+                try:
+                    await safe_edit_text(q, context, f"🔄 Перевожу группу <b>{escape(g.get('name', gid))}</b>...",
+                                         parse_mode="HTML")
+                except Exception:
+                    pass
+                new = await _shp_swap_group_move(gid, "(аккаунт AWS удалён)")
+                if new:
+                    out.append(f"группа {escape(g.get('name', gid))} → <code>{new}</code>")
+        for isp in ISP_LIST:
+            cur = _get_current_isp_ip(isp)
+            if cur in mine:
+                new = await _shp_swap_isp_move(isp, cur, "(аккаунт AWS удалён)")
+                if new:
+                    out.append(f"{escape(ISP_NAMES.get(isp, isp))} → <code>{new}</code>")
+    finally:
+        ip_leaving.difference_update(mine)
+    return out
 
 
 async def aws_sync_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -18971,9 +19010,14 @@ def shp_swap_marked_free() -> int:
     return n
 
 
+# IPs about to leave the pool (their AWS account is being deleted): never
+# a spare for the groups that are being moved off them
+ip_leaving: set = set()
+
+
 def ip_unfit_spare(ip: str) -> bool:
-    """Not to be handed out as a spare: being swapped, or shaped lately."""
-    return host_is_swapping(ip) or shp_recently_shaped(ip)
+    """Not to be handed out as a spare: being swapped, shaped lately, or leaving."""
+    return host_is_swapping(ip) or shp_recently_shaped(ip) or ip in ip_leaving
 
 
 def host_swap_bg(ip: str, reason: str) -> bool:
@@ -20368,8 +20412,11 @@ def router_ip_source(cn: str, groups: dict = None) -> tuple:
     isp_pptp = {"agts": "/current_pptp_ip_agts.txt", "telekom": "/current_pptp_ip_telekom.txt"}
     vpn = isp_vpn.get(isp, "/current_vpn_ip.txt")
     pptp = isp_pptp.get(isp, "/current_pptp_ip.txt")
+    groups = groups if groups is not None else load_ip_groups()
     gid = ip_group_of(cn, groups)
-    if gid:
+    if gid and groups.get(gid, {}).get("ip"):
+        # a group without an IP (unbound) does not hold its routers: they pull
+        # their ISP's IP until the group gets a new one
         vpn = f"/current_vpn_ip_g_{gid}.txt"
     if r.get("vpn_type") != "pptp":
         pptp = vpn
@@ -20514,14 +20561,19 @@ def _ipg_text_kb(gid: str):
         icon = {"agts": "🏢", "telekom": "📡"}.get(routers.get(cn, {}).get("isp", ""), "")
         rlines.append(f"  {st} {icon} {escape(cn)}")
     text = (f"👥 <b>Группа {escape(g.get('name', gid))}</b>\n\n"
-            f"IP: <code>{escape(g.get('ip') or 'не задан')}</code>\n"
+            f"IP: <code>{escape(g.get('ip') or 'не задан')}</code>"
+            + ("" if g.get("ip") else " — <i>роутеры сидят на IP своего провайдера</i>") + "\n"
             f"Файл: <code>current_vpn_ip_g_{gid}.txt</code>\n"
             f"Роутеров: <b>{len(g.get('routers', []))}</b>\n"
             f"Лимит скорости: <b>{lim_fmt(lim_load()['groups'].get(gid))}</b>\n" +
             ("\n".join(rlines) if rlines else "  <i>пусто</i>"))
     kb = [
         [InlineKeyboardButton("☑️ Роутеры группы", callback_data=f'ipg_sel:{gid}')],
-        [InlineKeyboardButton("🌐 Сменить IP группы", callback_data=f'ipg_ip:{gid}')],
+        [InlineKeyboardButton("🌐 Сменить IP группы" if g.get("ip") else "🌐 Задать IP группы",
+                              callback_data=f'ipg_ip:{gid}')]]
+    if g.get("ip"):
+        kb.append([InlineKeyboardButton("🔓 Отвязать IP", callback_data=f'ipg_unb:{gid}')])
+    kb += [
         [InlineKeyboardButton("🔁 Применить на роутеры", callback_data=f'ipg_push:{gid}')],
         [InlineKeyboardButton(f"🐢 Лимит: {lim_fmt(lim_load()['groups'].get(gid))}", callback_data=f'lim_g:{gid}')],
         [InlineKeyboardButton("🗑 Удалить группу", callback_data=f'ipg_del:{gid}')],
@@ -20754,16 +20806,67 @@ async def ipg_set_ip(q_or_msg, context, gid: str, ip: str):
         g["ip"] = ip
         if ip != old:
             g["ip_since"] = time.time()
+        was_unbound = not old and bool(g.get("routers"))
+        g.pop("unbound", None)
         save_ip_groups(groups)
         atomic_write(ip_group_file(gid), ip + "\n")
         rr_append_history(f"GROUP-{gid}: {old or '—'} -> {ip}")
         text = (f"✅ IP группы <b>{escape(g.get('name', gid))}</b>: "
                 f"<code>{escape(old or '—')}</code> → <code>{escape(ip)}</code>\n"
                 f"<i>Роутеры группы подхватят его в течение 5 минут.</i>")
+        if was_unbound and hasattr(q_or_msg, "data"):
+            # they sat on their ISP's IP: point them back at the group file now
+            report, _bad = await _ipg_push(q_or_msg, context, list(g["routers"]),
+                                           f"👥 Группа {escape(g.get('name', gid))}: возвращаю роутеры")
+            text += "\n" + report
+        elif was_unbound:
+            _ipsrc_pending_update([], list(g["routers"]))   # the watcher pushes them
     if hasattr(q_or_msg, "message") and hasattr(q_or_msg, "data"):
         await safe_edit_text(q_or_msg, context, text, parse_mode="HTML", reply_markup=back)
     else:
         await q_or_msg.reply_text(text, parse_mode="HTML", reply_markup=back)
+
+
+async def ipg_unbind_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    g = load_ip_groups().get(gid, {})
+    n = len(g.get("routers", []))
+    await safe_edit_text(update.callback_query, context,
+        f"🔓 Отвязать <code>{escape(g.get('ip', ''))}</code> от группы <b>{escape(g.get('name', gid))}</b>?\n\n"
+        f"IP станет свободным (его можно удалить из пула). "
+        f"{n} роутеров группы перейдут на IP своего провайдера, а группа, её роутеры и лимит останутся — "
+        f"когда задашь новый IP, роутеры вернутся на него.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Да, отвязать", callback_data=f'ipg_unbok:{gid}')],
+            [InlineKeyboardButton("◀️ Назад", callback_data=f'ipg_view:{gid}')]]))
+
+
+async def ipg_unbind(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    q = update.callback_query
+    groups = load_ip_groups()
+    g = groups.get(gid)
+    if not g or not g.get("ip"):
+        await ipg_menu(update, context); return
+    old = g["ip"]
+    g["ip"] = ""
+    g.pop("ip_since", None)
+    g["unbound"] = True
+    save_ip_groups(groups)   # routers leave the group file before we push
+    rr_append_history(f"GROUP-{gid}: {old} -> — (отвязан)")
+    members = list(g.get("routers", []))
+    report, bad = (await _ipg_push(q, context, members, f"🔓 Отвязываю IP группы {escape(g.get('name', gid))}")) \
+        if members else ("", [])
+    # the file keeps the old IP while some offline router still reads it
+    if not bad:
+        try:
+            os.remove(ip_group_file(gid))
+        except OSError:
+            pass
+    await safe_edit_text(q, context,
+        f"🔓 <code>{escape(old)}</code> отвязан от группы <b>{escape(g.get('name', gid))}</b> — теперь он свободен.\n"
+        f"{report}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группа", callback_data=f'ipg_view:{gid}')]]))
 
 
 async def ipg_del_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
