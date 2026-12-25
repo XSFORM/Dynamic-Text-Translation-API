@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.31"
+BOT_VERSION = "HYBRID OVPN+RR v2.32"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20889,7 +20889,18 @@ def fw_desired(cn: str, d: dict = None) -> list:
 
 
 def fw_hash(domains: list) -> str:
-    return hashlib.sha1("\n".join(domains).encode()).hexdigest()[:12] if domains else ""
+    return hashlib.sha1((FW_REV + "\n" + "\n".join(domains)).encode()).hexdigest()[:12] if domains else ""
+
+
+# iptables rules that go with a block. The DNS redirect sends every LAN DNS
+# query to the router's own dnsmasq: phones with 8.8.8.8 set by hand (or by
+# DHCP) asked Google directly and TikTok kept working on pop.
+FW_RULES = (
+    "-t filter -{op} FORWARD -p tcp --dport 853 -j REJECT",
+    "-t nat -{op} PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53",
+    "-t nat -{op} PREROUTING -i br0 -p tcp --dport 53 -j REDIRECT --to-ports 53",
+)
+FW_REV = "2"   # bump when the router-side setup changes: routers re-apply
 
 
 def fw_router_cmd(domains: list) -> str:
@@ -20897,20 +20908,27 @@ def fw_router_cmd(domains: list) -> str:
     conf = "/etc/storage/dnsmasq/dnsmasq.conf"
     post = "/etc/storage/post_iptables_script.sh"
     dns_lines = ["# RR-FW BEGIN"] + [f"address=/{x}/0.0.0.0" for x in domains] + ["# RR-FW END"]
-    ipt = "iptables -I FORWARD -p tcp --dport 853 -j REJECT"
     cmd = (f"touch {conf} ; sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {conf} ; "
            f"[ -f {post} ] || printf '#!/bin/sh\\n' > {post} ; "
-           f"sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {post} ; "
-           "for _i in 1 2 3 4 5 ; do iptables -D FORWARD -p tcp --dport 853 -j REJECT 2>/dev/null || break ; done ; ")
+           f"sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {post} ; ")
+    for r in FW_RULES:
+        cmd += f"for _i in 1 2 3 4 5 ; do iptables {r.format(op='D')} 2>/dev/null || break ; done ; "
     if domains:
+        blk = ["# RR-FW BEGIN"]
+        for r in FW_RULES:
+            blk += [f"iptables {r.format(op='D')} 2>/dev/null", f"iptables {r.format(op='I')}"]
+        blk += ["# RR-FW END"]
         cmd += ("printf '%s\\n' " + " ".join(f"'{x}'" for x in dns_lines) + f" >> {conf} ; "
-                f"printf '%s\\n' '# RR-FW BEGIN' 'iptables -D FORWARD -p tcp --dport 853 -j REJECT 2>/dev/null' "
-                f"'{ipt}' '# RR-FW END' > /tmp/rrfw.blk ; sed -i '1r /tmp/rrfw.blk' {post} ; "
-                f"chmod +x {post} ; {ipt} ; ")
+                "printf '%s\\n' " + " ".join(f"'{x}'" for x in blk) + " > /tmp/rrfw.blk ; "
+                f"sed -i '1r /tmp/rrfw.blk' {post} ; chmod +x {post} ; ")
+        for r in FW_RULES:
+            cmd += f"iptables {r.format(op='I')} ; "
     cmd += "mtd_storage.sh save >/dev/null 2>&1 ; restart_dhcpd >/dev/null 2>&1 ; sleep 2 ; "
     probe = domains[0] if domains else "tiktok.com"
     cmd += (f"echo FW_OK ; echo \"FW_N:$(grep -c '^address=/.*/0.0.0.0' {conf})\" ; "
-            f"echo \"FW_NS:$(nslookup {probe} 127.0.0.1 2>/dev/null | tail -n 2 | tr '\\n' ' ')\"")
+            f"echo \"FW_NS:$(nslookup {probe} 127.0.0.1 2>/dev/null | tail -n 2 | tr '\\n' ' ')\" ; "
+            "echo \"FW_REDIR:$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c 'dport 53 -j REDIRECT')\" ; "
+            "echo \"FW_DHCPDNS:$(nvram get dhcp_dns1_x) $(nvram get dhcp_dns2_x)\"")
     return cmd
 
 
@@ -20924,6 +20942,10 @@ def fw_parse(out: str) -> dict:
                 pass
         elif line.startswith("FW_NS:"):
             r["ns"] = line[6:].strip()
+        elif line.startswith("FW_REDIR:"):
+            r["redir"] = line[9:].strip()
+        elif line.startswith("FW_DHCPDNS:"):
+            r["dhcpdns"] = line[11:].strip()
     return r
 
 
@@ -20940,8 +20962,12 @@ def fw_apply_one(cn: str, d: dict = None) -> tuple:
         _fw_state_set(cn, fw_hash(doms))
         if doms:
             blocked = "0.0.0.0" in p["ns"]
+            redir = p.get("redir", "") not in ("", "0")
+            dd = p.get("dhcpdns", "").strip()
             return True, (f"блок {len(doms)} доменов, проверка {doms[0]} → "
-                          + ("0.0.0.0 ✅" if blocked else f"⚠️ {p['ns'] or 'нет ответа'}"))
+                          + ("0.0.0.0 ✅" if blocked else f"⚠️ {p['ns'] or 'нет ответа'}")
+                          + (" · DNS всех устройств через роутер ✅" if redir else " · ⚠️ перенаправление DNS не встало")
+                          + (f" · в DHCP раздаётся DNS {dd}" if dd else ""))
         return True, "блок снят"
     return False, (out or "нет ответа")[-200:]
 
