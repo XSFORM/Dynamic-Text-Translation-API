@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.37"
+BOT_VERSION = "HYBRID OVPN+RR v2.38"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20938,6 +20938,13 @@ FW_DEFAULT = {
             "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
             "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
             "musical.ly", "muscdn.com"]},
+        # DNS-over-HTTPS servers: a phone (Chrome "secure DNS", Android private
+        # DNS) asks them over 443 and the router's block never sees the query.
+        # Without their names it falls back to the router's DNS.
+        "doh": {"kind": "block", "name": "Обход DNS (DoH)", "icon": "🧬", "on": False, "scope": "test",
+                "domains": ["dns.google", "dns.google.com", "cloudflare-dns.com", "one.one.one.one",
+                            "dns.quad9.net", "doh.opendns.com", "dns.adguard.com", "dns.adguard-dns.com",
+                            "dns.nextdns.io"]},
         # Apple's own CDN (aaplimg.com sits in Apple's 17.0.0.0/8, not shared
         # with blocked services the way Google's caches are) + the update catalog
         "apple": {"kind": "bypass", "name": "Обновления Apple", "icon": "🍎", "on": False, "scope": "test",
