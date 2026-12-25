@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.35"
+BOT_VERSION = "HYBRID OVPN+RR v2.36"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8097,6 +8097,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await fw_test_router_receive(update, context); return
     if context.user_data.get('await_fw_edit'):
         await fw_edit_receive(update, context); return
+    if context.user_data.get('await_fw_check'):
+        await fw_check_receive(update, context); return
     if context.user_data.get('await_lim'):
         await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
@@ -9734,6 +9736,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_edit_start(update, context, data[5:])
     elif data == 'fw_tr':
         await fw_test_router_start(update, context)
+    elif data == 'fw_chk':
+        await fw_check_start(update, context)
     elif data == 'fw_probe':
         await fw_probe(update, context)
     elif data == 'fw_apply':
@@ -21115,8 +21119,9 @@ def _fw_text_kb(note: str = ""):
     lines.append("<i>Кнопки: вкл/выкл · где действует (🧪 тест-роутер / 🌍 все) · 📋 домены</i>")
     if note:
         lines += ["", note]
+    kb.append([InlineKeyboardButton("🔎 Проверить роутер клиента", callback_data="fw_chk")])
     kb.append([InlineKeyboardButton(f"🧪 Тест-роутер: {d.get('test_router') or '—'}", callback_data="fw_tr"),
-               InlineKeyboardButton("🔍 Проверить роутер", callback_data="fw_probe")])
+               InlineKeyboardButton("🔍 Возможности роутера", callback_data="fw_probe")])
     kb.append([InlineKeyboardButton("🔄 Применить сейчас", callback_data="fw_apply"),
                InlineKeyboardButton("🏠 Меню", callback_data="home")])
     return "\n".join(lines), InlineKeyboardMarkup(kb)
@@ -21261,6 +21266,96 @@ async def fw_test_router_receive(update: Update, context: ContextTypes.DEFAULT_T
         return
     d = fw_load(); d["test_router"] = cn; fw_save(d)
     await update.message.reply_text(f"✅ Тест-роутер: <b>{escape(cn)}</b>", parse_mode="HTML", reply_markup=kb)
+
+
+def fw_check_cmd(block: list) -> str:
+    conf = "/etc/storage/dnsmasq/dnsmasq.conf"
+    probe = block[0] if block else "tiktok.com"
+    rx = "|".join(re.escape(x) for x in block) or "tiktok"
+    return (f"echo \"N:$(grep -c '^address=/.*/0.0.0.0' {conf} 2>/dev/null)\" ; "
+            f"echo \"NS:$(nslookup {probe} 127.0.0.1 2>/dev/null | tail -n 2 | tr '\\n' ' ')\" ; "
+            "echo \"R:$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c 'dport 53 -j REDIRECT')\" ; "
+            "echo \"D:$(iptables -S FORWARD 2>/dev/null | grep -c 'dport 853 -j REJECT')\" ; "
+            f"echo \"LQ:$(grep -c '^log-queries' {conf} 2>/dev/null)\" ; echo ---LOG--- ; "
+            f"grep -iE {_sh_q(rx)} /tmp/syslog.log 2>/dev/null | grep -E ' (config|reply|cached) ' | tail -n 8")
+
+
+def fw_check_verdict(cn: str, want: list, out: str) -> str:
+    head, _, log = (out or "").partition("---LOG---")
+    v = {}
+    for line in head.splitlines():
+        if ":" in line:
+            k, _, val = line.partition(":")
+            v[k.strip()] = val.strip()
+    def num(k):
+        try:
+            return int(v.get(k, "0") or 0)
+        except ValueError:
+            return 0
+    log_lines = [x.strip() for x in log.splitlines() if x.strip()]
+    leaked = [x for x in log_lines if re.search(r" (reply|cached) \S+ is \d+\.\d+\.\d+\.\d+", x)
+              and not re.search(r" is 0\.0\.0\.0", x)]
+    blocked = [x for x in log_lines if " is 0.0.0.0" in x]
+    L = [f"🔎 <b>{escape(cn)}</b> — проверка блока", ""]
+    if not want:
+        L.append("ℹ️ Для этого роутера блок не включён (список выключен или действует только на тест-роутере).")
+    ok_n = num("N") >= len(want) > 0
+    L.append(("✅" if ok_n else "❌") + f" Домены в dnsmasq: {num('N')} из {len(want)}")
+    ns_ok = "0.0.0.0" in v.get("NS", "")
+    L.append(("✅" if ns_ok else "❌") + f" {escape(want[0] if want else 'tiktok.com')} → "
+             + escape(v.get("NS", "") or "нет ответа"))
+    L.append(("✅" if num("R") >= 2 else "❌") + f" Перехват DNS всех устройств: {num('R')} из 2")
+    L.append(("✅" if num("D") >= 1 else "⚠️") + " DoT (853) закрыт" + ("" if num("D") else " — нет"))
+    L.append("")
+    if not num("LQ"):
+        L.append("📋 DNS-лог выключен — видно только настройки, не запросы телефонов. "
+                 "Открой 👁 Мониторинг роутера (он включит лог) и проверь ещё раз, пока клиент открывает TikTok.")
+    elif leaked:
+        L.append("⚠️ <b>Есть настоящие ответы</b> — проверь время строк: если они до включения "
+                 "блока, это старый лог; если свежие — блок кто-то обходит:")
+        L += [f"<code>{escape(x[-120:])}</code>" for x in leaked[-4:]]
+    elif blocked:
+        L.append(f"✅ Запросы телефонов приходят на роутер и блокируются ({len(blocked)} в последних строках).")
+        L.append("Если у клиента TikTok всё равно открывается — у него мобильный интернет, свой VPN "
+                 "или TikTok в браузере с DoH.")
+    else:
+        L.append("ℹ️ Запросов TikTok в логе нет — телефон сейчас их не делает или ходит мимо роутера "
+                 "(мобильный интернет, свой VPN, DoH).")
+    all_ok = ok_n and ns_ok and num("R") >= 2 and not leaked
+    L.insert(1, "Итог: " + ("✅ блок на роутере работает" if all_ok and want else "⚠️ см. ниже"))
+    return "\n".join(L)
+
+
+async def fw_check_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_fw_check'] = True
+    await safe_edit_text(update.callback_query, context,
+        "🔎 Имя роутера клиента, например <code>P1</code>:",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="fw_menu")]]))
+
+
+async def fw_check_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_fw_check', None)
+    name = (update.message.text or "").strip()
+    cn = {c.lower(): c for c in load_routers()}.get(name.lower())
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Ещё роутер", callback_data="fw_chk"),
+                                InlineKeyboardButton("🧱 Файрвол", callback_data="fw_menu")]])
+    if not cn:
+        await update.message.reply_text(f"Роутера «{escape(name)}» нет.", parse_mode="HTML", reply_markup=kb)
+        return
+    msg = await update.message.reply_text(f"🔎 Проверяю <b>{escape(cn)}</b>...", parse_mode="HTML")
+    want = fw_desired(cn)["block"]
+    try:
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, fw_check_cmd(want), 30)
+    except Exception as e:
+        ok, out = False, str(e)
+    text = (fw_check_verdict(cn, want, out) if ok else
+            f"❌ <b>{escape(cn)}</b>: не ответил по SSH — {escape((out or '')[-150:])}")
+    try:
+        await msg.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
 
 
 FW_PROBE_CMD = (
