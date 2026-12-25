@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.33"
+BOT_VERSION = "HYBRID OVPN+RR v2.34"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20831,9 +20831,6 @@ FW_DEFAULT = {
             "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
             "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
             "musical.ly", "muscdn.com"]},
-        "playmarket": {"kind": "bypass", "name": "Play Market", "icon": "▶️", "on": False, "scope": "test", "domains": [
-            "play.google.com", "play.googleapis.com", "play-fe.googleapis.com",
-            "play-lh.googleusercontent.com", "android.clients.google.com", "gvt1.com"]},
     },
 }
 FW_BYPASS_SCRIPT = "/etc/storage/rr_bypass.sh"
@@ -20850,6 +20847,9 @@ def fw_load() -> dict:
         d = json.loads(json.dumps(FW_DEFAULT))
     d.setdefault("test_router", "pop")
     d.setdefault("lists", {})
+    # Play Market bypass broke YouTube (blocked in TM): Google serves both
+    # from the same IPs (gvt1 caches) — a direct route to one breaks the other
+    d["lists"].pop("playmarket", None)
     for k, v in FW_DEFAULT["lists"].items():
         d["lists"].setdefault(k, json.loads(json.dumps(v)))
     for k, v in d["lists"].items():
@@ -21092,6 +21092,8 @@ def _fw_text_kb(note: str = ""):
     kb = []
     for kind, title in (("block", "🚫 Заблокировано"), ("bypass", "↪️ В обход VPN")):
         lines.append(f"<b>{title}</b>")
+        if not any(v.get("kind") == kind for v in d["lists"].values()):
+            lines.append("  <i>пусто</i>")
         for key, v in d["lists"].items():
             if v.get("kind") != kind:
                 continue
