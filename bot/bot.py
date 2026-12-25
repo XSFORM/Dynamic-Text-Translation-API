@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.32"
+BOT_VERSION = "HYBRID OVPN+RR v2.33"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8095,6 +8095,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await ipc_router_receive(update, context); return
     if context.user_data.get('await_fw_router'):
         await fw_test_router_receive(update, context); return
+    if context.user_data.get('await_fw_edit'):
+        await fw_edit_receive(update, context); return
     if context.user_data.get('await_lim'):
         await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
@@ -9726,8 +9728,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_toggle(update, context, data[5:])
     elif data.startswith('fw_l:'):
         await fw_list(update, context, data[5:])
-    elif data == 'fw_scope':
-        await fw_scope_toggle(update, context)
+    elif data.startswith('fw_s:'):
+        await fw_scope_toggle(update, context, data[5:])
+    elif data.startswith('fw_e:'):
+        await fw_edit_start(update, context, data[5:])
     elif data == 'fw_tr':
         await fw_test_router_start(update, context)
     elif data == 'fw_probe':
@@ -20810,21 +20814,30 @@ async def ipg_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: st
 FW_FILE = "/root/monitor_bot/firewall.json"
 FW_STATE_FILE = "/root/monitor_bot/firewall_state.json"
 FW_CHECK_S = 300
+FW_RESYNC_EVERY = 72            # x FW_CHECK_S = 6 h: re-apply everywhere (a reset or
+                                # a deploy may have wiped our lines on a router)
 FW_DOMAIN_RE = re.compile(r"^(?=.{3,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
+# byteoversea / ibytedtos / ibyteimg / ipstatp are ByteDance's shared CDN:
+# games of ByteDance studios (Mobile Legends…) and CapCut load from them too —
+# blocking them stopped a game update. TikTok's own domains are enough.
+FW_TIKTOK_OLD = {"tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
+                 "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
+                 "musical.ly", "muscdn.com", "byteoversea.com", "byteoversea.net",
+                 "ibytedtos.com", "ibyteimg.com", "ipstatp.com"}
 FW_DEFAULT = {
-    "scope": "test",
     "test_router": "pop",
     "lists": {
-        "tiktok": {"kind": "block", "name": "TikTok", "icon": "🎵", "on": False, "domains": [
+        "tiktok": {"kind": "block", "name": "TikTok", "icon": "🎵", "on": False, "scope": "test", "domains": [
             "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
             "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
-            "musical.ly", "muscdn.com", "byteoversea.com", "byteoversea.net",
-            "ibytedtos.com", "ibyteimg.com", "ipstatp.com"]},
-        "playmarket": {"kind": "bypass", "name": "Play Market", "icon": "▶️", "on": False, "domains": [
+            "musical.ly", "muscdn.com"]},
+        "playmarket": {"kind": "bypass", "name": "Play Market", "icon": "▶️", "on": False, "scope": "test", "domains": [
             "play.google.com", "play.googleapis.com", "play-fe.googleapis.com",
             "play-lh.googleusercontent.com", "android.clients.google.com", "gvt1.com"]},
     },
 }
+FW_BYPASS_SCRIPT = "/etc/storage/rr_bypass.sh"
+FW_BYPASS_CRON = "* * * * * sh /etc/storage/rr_bypass.sh"
 
 
 def fw_load() -> dict:
@@ -20835,15 +20848,21 @@ def fw_load() -> dict:
             raise ValueError
     except Exception:
         d = json.loads(json.dumps(FW_DEFAULT))
-    d.setdefault("scope", "test")
     d.setdefault("test_router", "pop")
     d.setdefault("lists", {})
     for k, v in FW_DEFAULT["lists"].items():
         d["lists"].setdefault(k, json.loads(json.dumps(v)))
+    for k, v in d["lists"].items():
+        # v2.31 had one scope for all lists; a bypass list starts on the test router
+        v.setdefault("scope", d.get("scope", "test") if v.get("kind") == "block" else "test")
+    tt = d["lists"].get("tiktok")
+    if tt and set(tt.get("domains", [])) == FW_TIKTOK_OLD:
+        tt["domains"] = list(FW_DEFAULT["lists"]["tiktok"]["domains"])
     return d
 
 
 def fw_save(d: dict):
+    d.pop("scope", None)
     atomic_write(FW_FILE, json.dumps(d, ensure_ascii=False, indent=1))
 
 
@@ -20865,31 +20884,36 @@ def _fw_state_set(cn: str, h: str):
     atomic_write(FW_STATE_FILE, json.dumps(d))
 
 
-def fw_routers_in_scope(d: dict = None) -> list:
-    d = d or fw_load()
-    routers = load_routers()
-    if d.get("scope") == "all":
-        return sorted(routers, key=_natural_key)
-    t = {c.lower(): c for c in routers}.get((d.get("test_router") or "").lower())
+def fw_test_router(d: dict) -> str:
+    return {c.lower(): c for c in load_routers()}.get((d.get("test_router") or "").lower(), "")
+
+
+def fw_list_routers(v: dict, d: dict) -> list:
+    if v.get("scope") == "all":
+        return sorted(load_routers(), key=_natural_key)
+    t = fw_test_router(d)
     return [t] if t else []
 
 
-def fw_block_domains(d: dict) -> list:
-    out = []
-    for v in d["lists"].values():
-        if v.get("kind") == "block" and v.get("on"):
-            out += [x for x in v.get("domains", []) if FW_DOMAIN_RE.match(x)]
-    return sorted(set(out))
-
-
-def fw_desired(cn: str, d: dict = None) -> list:
-    """Blocked domains this router should have ([] = nothing)."""
+def fw_desired(cn: str, d: dict = None) -> dict:
+    """{"block": [...], "bypass": [...]} this router should have."""
     d = d or fw_load()
-    return fw_block_domains(d) if cn in fw_routers_in_scope(d) else []
+    out = {"block": set(), "bypass": set()}
+    for v in d["lists"].values():
+        if v.get("on") and v.get("kind") in out and cn in fw_list_routers(v, d):
+            out[v["kind"]] |= {x for x in v.get("domains", []) if FW_DOMAIN_RE.match(x)}
+    out["bypass"] -= out["block"]
+    return {k: sorted(s) for k, s in out.items()}
 
 
-def fw_hash(domains: list) -> str:
-    return hashlib.sha1((FW_REV + "\n" + "\n".join(domains)).encode()).hexdigest()[:12] if domains else ""
+FW_REV = "3"   # bump when the router-side setup changes: routers re-apply
+
+
+def fw_hash(want: dict) -> str:
+    if not want.get("block") and not want.get("bypass"):
+        return ""
+    raw = FW_REV + "|" + ",".join(want.get("block", [])) + "|" + ",".join(want.get("bypass", []))
+    return hashlib.sha1(raw.encode()).hexdigest()[:12]
 
 
 # iptables rules that go with a block. The DNS redirect sends every LAN DNS
@@ -20900,76 +20924,127 @@ FW_RULES = (
     "-t nat -{op} PREROUTING -i br0 -p udp --dport 53 -j REDIRECT --to-ports 53",
     "-t nat -{op} PREROUTING -i br0 -p tcp --dport 53 -j REDIRECT --to-ports 53",
 )
-FW_REV = "2"   # bump when the router-side setup changes: routers re-apply
 
 
-def fw_router_cmd(domains: list) -> str:
+def _sh_q(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def fw_bypass_script(domains: list) -> str:
+    """The router's bypass script, run by cron every minute. The kernel has
+    no ipset, so: learn the IPs our domains resolve to (dnsmasq log replies
+    + a direct lookup) and give each a /32 route via the WAN — more specific
+    than the tunnel's 0.0.0.0/1 + 128.0.0.0/1. Routes carry proto 99, so
+    they can be removed all at once."""
+    rx = "|".join(re.escape(x) for x in domains)
+    return "\n".join([
+        "#!/bin/sh",
+        "# RR-FW bypass (written by the bot): these domains go via the WAN, not the VPN",
+        "DOMS=" + _sh_q(" ".join(domains)),
+        "RX=" + _sh_q(f"^([^ ]*\\.)?({rx}) ([0-9]+\\.){{3}}[0-9]+$"),
+        "IPS=/tmp/rr_bypass.ips",
+        "GW=$(nvram get wan0_gateway 2>/dev/null) ; IF=$(nvram get wan0_ifname_t 2>/dev/null)",
+        "case \"$GW\" in ''|0.0.0.0) GW=$(ip route | awk '$1==\"default\" && $0 !~ /tun/ {print $3; exit}') ;; esac",
+        "[ -n \"$IF\" ] || IF=$(ip route | awk '$1==\"default\" && $0 !~ /tun/ {print $5; exit}')",
+        "[ -n \"$GW\" ] && [ -n \"$IF\" ] || exit 0",
+        "touch $IPS",
+        "grep ' reply ' /tmp/syslog.log 2>/dev/null | "
+        "awk '{for(i=1;i<NF;i++) if($i==\"reply\"){print $(i+1), $(i+3); break}}' | "
+        "grep -E \"$RX\" | awk '{print $2}' >> $IPS",
+        "for d in $DOMS ; do nslookup $d 127.0.0.1 2>/dev/null | sed '1,2d' | "
+        "grep -oE '([0-9]{1,3}\\.){3}[0-9]{1,3}' >> $IPS ; done",
+        "grep -vE '^(0\\.|127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)' $IPS | sort -u | tail -n 400 > $IPS.n "
+        "&& mv $IPS.n $IPS",
+        "while read ip ; do ip route replace $ip/32 via $GW dev $IF proto 99 2>/dev/null ; done < $IPS",
+        "exit 0",
+    ]) + "\n"
+
+
+def fw_router_cmd(want: dict) -> str:
     """Shell for the router: (re)write our blocks, restart dnsmasq, check."""
+    block, bypass = want.get("block", []), want.get("bypass", [])
     conf = "/etc/storage/dnsmasq/dnsmasq.conf"
     post = "/etc/storage/post_iptables_script.sh"
-    dns_lines = ["# RR-FW BEGIN"] + [f"address=/{x}/0.0.0.0" for x in domains] + ["# RR-FW END"]
     cmd = (f"touch {conf} ; sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {conf} ; "
            f"[ -f {post} ] || printf '#!/bin/sh\\n' > {post} ; "
            f"sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {post} ; ")
     for r in FW_RULES:
         cmd += f"for _i in 1 2 3 4 5 ; do iptables {r.format(op='D')} 2>/dev/null || break ; done ; "
-    if domains:
+    dns_lines = [f"address=/{x}/0.0.0.0" for x in block] + (["log-queries"] if bypass else [])
+    if dns_lines:
+        cmd += ("printf '%s\\n' " + " ".join(_sh_q(x) for x in ["# RR-FW BEGIN"] + dns_lines + ["# RR-FW END"])
+                + f" >> {conf} ; ")
+    if block:
         blk = ["# RR-FW BEGIN"]
         for r in FW_RULES:
             blk += [f"iptables {r.format(op='D')} 2>/dev/null", f"iptables {r.format(op='I')}"]
         blk += ["# RR-FW END"]
-        cmd += ("printf '%s\\n' " + " ".join(f"'{x}'" for x in dns_lines) + f" >> {conf} ; "
-                "printf '%s\\n' " + " ".join(f"'{x}'" for x in blk) + " > /tmp/rrfw.blk ; "
+        cmd += ("printf '%s\\n' " + " ".join(_sh_q(x) for x in blk) + " > /tmp/rrfw.blk ; "
                 f"sed -i '1r /tmp/rrfw.blk' {post} ; chmod +x {post} ; ")
         for r in FW_RULES:
             cmd += f"iptables {r.format(op='I')} ; "
+    # bypass: script + cron line; never rewrite a crontab we could not read
+    cron_edit = ("_c=$(crontab -l 2>/dev/null) && echo \"$_c\" | grep -q update_script && "
+                 "{ echo \"$_c\" | grep -v rr_bypass | grep -v '^[[:space:]]*$' ; %s} | crontab - ; ")
+    cmd += "ip route flush proto 99 2>/dev/null ; rm -f /tmp/rr_bypass.ips ; "
+    if bypass:
+        cmd += ("printf '%s\\n' " + " ".join(_sh_q(x) for x in fw_bypass_script(bypass).splitlines())
+                + f" > {FW_BYPASS_SCRIPT} ; chmod +x {FW_BYPASS_SCRIPT} ; "
+                + cron_edit % f"echo {_sh_q(FW_BYPASS_CRON)} ; ")
+    else:
+        cmd += f"rm -f {FW_BYPASS_SCRIPT} ; " + cron_edit % ""
     cmd += "mtd_storage.sh save >/dev/null 2>&1 ; restart_dhcpd >/dev/null 2>&1 ; sleep 2 ; "
-    probe = domains[0] if domains else "tiktok.com"
+    if bypass:
+        cmd += f"sh {FW_BYPASS_SCRIPT} ; "
+    probe = block[0] if block else "tiktok.com"
     cmd += (f"echo FW_OK ; echo \"FW_N:$(grep -c '^address=/.*/0.0.0.0' {conf})\" ; "
             f"echo \"FW_NS:$(nslookup {probe} 127.0.0.1 2>/dev/null | tail -n 2 | tr '\\n' ' ')\" ; "
             "echo \"FW_REDIR:$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c 'dport 53 -j REDIRECT')\" ; "
-            "echo \"FW_DHCPDNS:$(nvram get dhcp_dns1_x) $(nvram get dhcp_dns2_x)\"")
+            "echo \"FW_DHCPDNS:$(nvram get dhcp_dns1_x) $(nvram get dhcp_dns2_x)\" ; "
+            "echo \"FW_BYP:$(ip route show proto 99 2>/dev/null | wc -l)\" ; "
+            "echo \"FW_CRON:$(crontab -l 2>/dev/null | grep -c rr_bypass)\"")
     return cmd
 
 
 def fw_parse(out: str) -> dict:
     r = {"ok": "FW_OK" in (out or ""), "n": 0, "ns": ""}
     for line in (out or "").splitlines():
-        if line.startswith("FW_N:"):
-            try:
-                r["n"] = int(line[5:].strip() or 0)
-            except ValueError:
-                pass
-        elif line.startswith("FW_NS:"):
-            r["ns"] = line[6:].strip()
-        elif line.startswith("FW_REDIR:"):
-            r["redir"] = line[9:].strip()
-        elif line.startswith("FW_DHCPDNS:"):
-            r["dhcpdns"] = line[11:].strip()
+        for key, name in (("FW_N:", "n"), ("FW_NS:", "ns"), ("FW_REDIR:", "redir"),
+                          ("FW_DHCPDNS:", "dhcpdns"), ("FW_BYP:", "byp"), ("FW_CRON:", "cron")):
+            if line.startswith(key):
+                val = line[len(key):].strip()
+                if name == "n":
+                    try:
+                        val = int(val or 0)
+                    except ValueError:
+                        val = 0
+                r[name] = val
     return r
 
 
 def fw_apply_one(cn: str, d: dict = None) -> tuple:
     """(ok, text). Pushes this router's desired state; remembers its hash."""
     d = d or fw_load()
-    doms = fw_desired(cn, d)
+    want = fw_desired(cn, d)
     try:
-        ok, out = router_ssh_exec(cn, fw_router_cmd(doms), 40)
+        ok, out = router_ssh_exec(cn, fw_router_cmd(want), 60)
     except Exception as e:
         ok, out = False, str(e)
     p = fw_parse(out)
-    if ok and p["ok"]:
-        _fw_state_set(cn, fw_hash(doms))
-        if doms:
-            blocked = "0.0.0.0" in p["ns"]
-            redir = p.get("redir", "") not in ("", "0")
-            dd = p.get("dhcpdns", "").strip()
-            return True, (f"блок {len(doms)} доменов, проверка {doms[0]} → "
-                          + ("0.0.0.0 ✅" if blocked else f"⚠️ {p['ns'] or 'нет ответа'}")
-                          + (" · DNS всех устройств через роутер ✅" if redir else " · ⚠️ перенаправление DNS не встало")
-                          + (f" · в DHCP раздаётся DNS {dd}" if dd else ""))
-        return True, "блок снят"
-    return False, (out or "нет ответа")[-200:]
+    if not (ok and p["ok"]):
+        return False, (out or "нет ответа")[-200:]
+    _fw_state_set(cn, fw_hash(want))
+    parts = []
+    if want["block"]:
+        blocked = "0.0.0.0" in p["ns"]
+        parts.append(f"блок {len(want['block'])} доменов, {want['block'][0]} → "
+                     + ("0.0.0.0 ✅" if blocked else f"⚠️ {p['ns'] or 'нет ответа'}"))
+        parts.append("DNS через роутер ✅" if p.get("redir", "") not in ("", "0")
+                     else "⚠️ перехват DNS не встал")
+    if want["bypass"]:
+        parts.append(f"обход: {want['bypass'].__len__()} доменов, маршрутов сейчас {p.get('byp', '?')}"
+                     + ("" if p.get("cron", "") not in ("", "0") else " · ⚠️ строка cron не добавилась"))
+    return True, " · ".join(parts) or "всё снято"
 
 
 def fw_out_of_sync() -> list:
@@ -20977,17 +21052,23 @@ def fw_out_of_sync() -> list:
     d, st = fw_load(), _fw_state()
     out = []
     for cn in load_routers():
-        want = fw_hash(fw_desired(cn, d))
-        if st.get(cn, "") != want:
+        if st.get(cn, "") != fw_hash(fw_desired(cn, d)):
             out.append(cn)
     return sorted(out, key=_natural_key)
 
 
 async def fw_watch(app):
-    """Bring routers that were offline (or new, or out of scope now) in line."""
+    """Bring routers that were offline (or new, or out of scope now) in line;
+    every 6 h re-apply on all of them, in case a reset wiped our lines."""
     await asyncio.sleep(180)
+    n = 0
     while True:
         try:
+            n += 1
+            if n % FW_RESYNC_EVERY == 0:
+                st = _fw_state()
+                for cn in list(st):
+                    _fw_state_set(cn, "x" + st[cn])     # mark stale
             todo = fw_out_of_sync()
             if todo:
                 routers = load_routers()
@@ -21004,34 +21085,32 @@ async def fw_watch(app):
 
 def _fw_text_kb(note: str = ""):
     d = fw_load()
-    scope = fw_routers_in_scope(d)
     todo = fw_out_of_sync()
-    where = (f"🌍 все роутеры ({len(scope)})" if d["scope"] == "all"
-             else f"🧪 только тест-роутер <b>{escape(d.get('test_router') or '—')}</b>"
-                  + ("" if scope else " ⚠️ не найден"))
-    lines = ["🧱 <b>Файрвол</b>", f"Где действует: {where}", ""]
+    tr = fw_test_router(d)
+    lines = ["🧱 <b>Файрвол</b>",
+             f"🧪 Тест-роутер: <b>{escape(d.get('test_router') or '—')}</b>" + ("" if tr else " ⚠️ не найден"), ""]
     kb = []
     for kind, title in (("block", "🚫 Заблокировано"), ("bypass", "↪️ В обход VPN")):
         lines.append(f"<b>{title}</b>")
         for key, v in d["lists"].items():
             if v.get("kind") != kind:
                 continue
-            state = "✅ вкл" if v.get("on") else "❌ выкл"
-            extra = " · <i>пока не применяется — нужна проверка роутера</i>" if kind == "bypass" else ""
-            lines.append(f"  {v.get('icon', '')} {escape(v['name'])}: {state} · {len(v.get('domains', []))} доменов{extra}")
-            kb.append([InlineKeyboardButton(f"{v.get('icon', '')} {v['name']}: {'✅ вкл' if v.get('on') else '❌ выкл'}",
+            where = "🌍 все" if v.get("scope") == "all" else "🧪 тест"
+            lines.append(f"  {v.get('icon', '')} {escape(v['name'])}: {'✅ вкл' if v.get('on') else '❌ выкл'}"
+                         f" · {where} · {len(v.get('domains', []))} доменов")
+            kb.append([InlineKeyboardButton(f"{v.get('icon', '')} {v['name']}: {'✅' if v.get('on') else '❌'}",
                                             callback_data=f"fw_t:{key}"),
-                       InlineKeyboardButton("📋 Домены", callback_data=f"fw_l:{key}")])
+                       InlineKeyboardButton(where, callback_data=f"fw_s:{key}"),
+                       InlineKeyboardButton("📋", callback_data=f"fw_l:{key}")])
         lines.append("")
     lines.append("Синхронизация: " + ("✅ все роутеры в порядке" if not todo else
                  f"⏳ ждут применения: {len(todo)} ({', '.join(escape(c) for c in todo[:8])}"
                  f"{'…' if len(todo) > 8 else ''}) — бот применит, как только будут в сети"))
+    lines.append("<i>Кнопки: вкл/выкл · где действует (🧪 тест-роутер / 🌍 все) · 📋 домены</i>")
     if note:
         lines += ["", note]
-    kb.append([InlineKeyboardButton("🧪 Только тест-роутер" if d["scope"] == "all" else "🌍 Включить для всех",
-                                    callback_data="fw_scope")])
     kb.append([InlineKeyboardButton(f"🧪 Тест-роутер: {d.get('test_router') or '—'}", callback_data="fw_tr"),
-               InlineKeyboardButton("🔍 Проверить для обхода", callback_data="fw_probe")])
+               InlineKeyboardButton("🔍 Проверить роутер", callback_data="fw_probe")])
     kb.append([InlineKeyboardButton("🔄 Применить сейчас", callback_data="fw_apply"),
                InlineKeyboardButton("🏠 Меню", callback_data="home")])
     return "\n".join(lines), InlineKeyboardMarkup(kb)
@@ -21062,12 +21141,14 @@ async def fw_apply_now(update: Update, context: ContextTypes.DEFAULT_TYPE, cns: 
         ok, txt = await asyncio.to_thread(fw_apply_one, cn, d)
         (res_ok if ok else res_bad).append(f"{escape(cn)}: {escape(txt)}")
     lines = []
-    if res_ok:
+    if len(res_ok) > 6:
+        lines.append(f"✅ Применено на {len(res_ok)} роутерах; первый: {res_ok[0]}")
+    elif res_ok:
         lines.append("✅ " + "\n✅ ".join(res_ok))
     if res_bad:
-        lines.append("❌ " + "\n❌ ".join(res_bad))
+        lines.append("❌ " + "\n❌ ".join(res_bad[:10]))
     if res_off:
-        lines.append(f"⏳ Оффлайн, применю позже: {', '.join(escape(c) for c in res_off)}")
+        lines.append(f"⏳ Оффлайн, применю позже: {len(res_off)}")
     await fw_menu(update, context, "\n".join(lines) or "Нечего применять — всё в порядке.")
 
 
@@ -21078,22 +21159,17 @@ async def fw_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str
         await fw_menu(update, context); return
     v["on"] = not v.get("on")
     fw_save(d)
-    if v.get("kind") == "bypass":
-        await fw_menu(update, context, "↪️ Сохранено. Обход начнёт работать после проверки роутера "
-                                       "(«🔍 Проверить для обхода») и следующего обновления бота.")
-        return
-    await fw_apply_now(update, context, [c for c in fw_out_of_sync()])
+    await fw_apply_now(update, context)
 
 
-async def fw_scope_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def fw_scope_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
     d = fw_load()
-    d["scope"] = "test" if d["scope"] == "all" else "all"
+    v = d["lists"].get(key)
+    if not v:
+        await fw_menu(update, context); return
+    v["scope"] = "test" if v.get("scope") == "all" else "all"
     fw_save(d)
-    if d["scope"] == "all":
-        await fw_menu(update, context, "🌍 Теперь для всех роутеров. Нажми «🔄 Применить сейчас» — "
-                                       "или бот сам разошлёт в течение 5 минут.")
-    else:
-        await fw_apply_now(update, context)
+    await fw_apply_now(update, context)
 
 
 async def fw_list(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
@@ -21103,16 +21179,68 @@ async def fw_list(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
     text = (f"{v.get('icon', '')} <b>{escape(v['name'])}</b> — "
             f"{'блок' if v['kind'] == 'block' else 'в обход VPN'}\n\n"
             + "\n".join(f"<code>{escape(x)}</code>" for x in v.get("domains", []))
-            + "\n\n<i>Поддомены тоже входят: tiktok.com = www.tiktok.com, m.tiktok.com…</i>")
+            + "\n\n<i>Поддомены входят: tiktok.com = www.tiktok.com, m.tiktok.com…</i>")
     await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Файрвол", callback_data="fw_menu")]]))
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ Изменить домены", callback_data=f"fw_e:{key}")],
+            [InlineKeyboardButton("◀️ Файрвол", callback_data="fw_menu")]]))
+
+
+async def fw_edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
+    _clear_awaits(context)
+    context.user_data['await_fw_edit'] = key
+    await safe_edit_text(update.callback_query, context,
+        "✏️ Пришли строки: <code>+домен</code> — добавить, <code>-домен</code> — убрать.\n"
+        "Например:\n<code>+capcut.com\n-muscdn.com</code>",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data=f"fw_l:{key}")]]))
+
+
+def fw_edit_apply(doms: list, text: str) -> tuple:
+    """-> (new list, added, removed, errors)."""
+    cur = list(doms)
+    add, rem, errs = [], [], []
+    for line in (text or "").splitlines():
+        line = line.strip().lower()
+        if not line:
+            continue
+        op, dom = line[0], line[1:].strip()
+        dom = re.sub(r"^https?://", "", dom).split("/")[0]
+        if op not in "+-" or not FW_DOMAIN_RE.match(dom):
+            errs.append(line)
+            continue
+        if op == "+" and dom not in cur:
+            cur.append(dom); add.append(dom)
+        elif op == "-" and dom in cur:
+            cur.remove(dom); rem.append(dom)
+    return cur, add, rem, errs
+
+
+async def fw_edit_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    key = context.user_data.pop('await_fw_edit', None)
+    d = fw_load()
+    v = d["lists"].get(key)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🧱 Файрвол", callback_data="fw_menu")]])
+    if not v:
+        await update.message.reply_text("Список не найден.", reply_markup=kb); return
+    v["domains"], add, rem, errs = fw_edit_apply(v.get("domains", []), update.message.text)
+    fw_save(d)
+    lines = []
+    if add:
+        lines.append("➕ " + ", ".join(escape(x) for x in add))
+    if rem:
+        lines.append("➖ " + ", ".join(escape(x) for x in rem))
+    if errs:
+        lines.append("⚠️ не понял: " + ", ".join(escape(x) for x in errs[:5]))
+    lines.append("Роутеры получат новый список в течение 5 мин (или «🔄 Применить сейчас»).")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
 
 
 async def fw_test_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _clear_awaits(context)
     context.user_data['await_fw_router'] = True
     await safe_edit_text(update.callback_query, context,
-        "🧪 Имя тест-роутера (на нём файрвол проверяется первым), например <code>pop</code>:",
+        "🧪 Имя тест-роутера (на нём списки с «🧪 тест» проверяются первыми), например <code>pop</code>:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ Отмена", callback_data="fw_menu")]]))
 
