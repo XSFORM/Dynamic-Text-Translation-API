@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.30"
+BOT_VERSION = "HYBRID OVPN+RR v2.31"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7409,7 +7409,8 @@ def get_main_keyboard():
          InlineKeyboardButton("📡 Роутеры", callback_data='menu_routers')],
         [InlineKeyboardButton("🌐 GOST Серверы", callback_data='gost_menu'),
          InlineKeyboardButton("🔍 Сеть", callback_data='menu_network')],
-        [InlineKeyboardButton("🧮 Пул IP", callback_data='ipc_menu')],
+        [InlineKeyboardButton("🧮 Пул IP", callback_data='ipc_menu'),
+         InlineKeyboardButton("🧱 Файрвол", callback_data='fw_menu')],
         [InlineKeyboardButton("⚙️ Система", callback_data='menu_system'),
          InlineKeyboardButton("❓ Помощь", callback_data='help')],
     ]
@@ -8092,6 +8093,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await aeza_receive(update, context); return
     if context.user_data.get('await_ipc_router'):
         await ipc_router_receive(update, context); return
+    if context.user_data.get('await_fw_router'):
+        await fw_test_router_receive(update, context); return
     if context.user_data.get('await_lim'):
         await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
@@ -9717,6 +9720,20 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await lim_clear(update, context, True)
     elif data == 'ipc_menu':
         await ipc_menu(update, context)
+    elif data == 'fw_menu':
+        await fw_menu(update, context)
+    elif data.startswith('fw_t:'):
+        await fw_toggle(update, context, data[5:])
+    elif data.startswith('fw_l:'):
+        await fw_list(update, context, data[5:])
+    elif data == 'fw_scope':
+        await fw_scope_toggle(update, context)
+    elif data == 'fw_tr':
+        await fw_test_router_start(update, context)
+    elif data == 'fw_probe':
+        await fw_probe(update, context)
+    elif data == 'fw_apply':
+        await fw_apply_now(update, context)
     elif data.startswith('ipc_run:'):
         asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
     elif data == 'ipc_toggle':
@@ -20777,6 +20794,348 @@ async def ipg_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: st
 
 
 # =====================================================================
+#  FIREWALL — block / bypass lists on the routers
+# =====================================================================
+# Block: dnsmasq on the router answers 0.0.0.0 for the list's domains, so
+# no device behind it reaches them (TikTok kept fronts shaped all night:
+# a video feed fills the line for hours, even at 1 Мбит). DoT (tcp/853) is
+# closed too while a block is on — Android "Private DNS" would go around
+# the router's dnsmasq. Everything lives between "# RR-FW BEGIN/END"
+# markers in /etc/storage/dnsmasq/dnsmasq.conf and post_iptables_script.sh,
+# so turning it off removes exactly what was added.
+# Bypass (straight through the local ISP, not the tunnel) needs ipset + ip
+# rule on the router: lists are kept, applied only after a router probe.
+# Scope: "test" = only the test router, "all" = every router. A watcher
+# brings offline/new routers in line: each router's applied state is a hash.
+FW_FILE = "/root/monitor_bot/firewall.json"
+FW_STATE_FILE = "/root/monitor_bot/firewall_state.json"
+FW_CHECK_S = 300
+FW_DOMAIN_RE = re.compile(r"^(?=.{3,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
+FW_DEFAULT = {
+    "scope": "test",
+    "test_router": "pop",
+    "lists": {
+        "tiktok": {"kind": "block", "name": "TikTok", "icon": "🎵", "on": False, "domains": [
+            "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
+            "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
+            "musical.ly", "muscdn.com", "byteoversea.com", "byteoversea.net",
+            "ibytedtos.com", "ibyteimg.com", "ipstatp.com"]},
+        "playmarket": {"kind": "bypass", "name": "Play Market", "icon": "▶️", "on": False, "domains": [
+            "play.google.com", "play.googleapis.com", "play-fe.googleapis.com",
+            "play-lh.googleusercontent.com", "android.clients.google.com", "gvt1.com"]},
+    },
+}
+
+
+def fw_load() -> dict:
+    try:
+        with open(FW_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError
+    except Exception:
+        d = json.loads(json.dumps(FW_DEFAULT))
+    d.setdefault("scope", "test")
+    d.setdefault("test_router", "pop")
+    d.setdefault("lists", {})
+    for k, v in FW_DEFAULT["lists"].items():
+        d["lists"].setdefault(k, json.loads(json.dumps(v)))
+    return d
+
+
+def fw_save(d: dict):
+    atomic_write(FW_FILE, json.dumps(d, ensure_ascii=False, indent=1))
+
+
+def _fw_state() -> dict:
+    try:
+        with open(FW_STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fw_state_set(cn: str, h: str):
+    d = _fw_state()
+    if h:
+        d[cn] = h
+    else:
+        d.pop(cn, None)
+    atomic_write(FW_STATE_FILE, json.dumps(d))
+
+
+def fw_routers_in_scope(d: dict = None) -> list:
+    d = d or fw_load()
+    routers = load_routers()
+    if d.get("scope") == "all":
+        return sorted(routers, key=_natural_key)
+    t = {c.lower(): c for c in routers}.get((d.get("test_router") or "").lower())
+    return [t] if t else []
+
+
+def fw_block_domains(d: dict) -> list:
+    out = []
+    for v in d["lists"].values():
+        if v.get("kind") == "block" and v.get("on"):
+            out += [x for x in v.get("domains", []) if FW_DOMAIN_RE.match(x)]
+    return sorted(set(out))
+
+
+def fw_desired(cn: str, d: dict = None) -> list:
+    """Blocked domains this router should have ([] = nothing)."""
+    d = d or fw_load()
+    return fw_block_domains(d) if cn in fw_routers_in_scope(d) else []
+
+
+def fw_hash(domains: list) -> str:
+    return hashlib.sha1("\n".join(domains).encode()).hexdigest()[:12] if domains else ""
+
+
+def fw_router_cmd(domains: list) -> str:
+    """Shell for the router: (re)write our blocks, restart dnsmasq, check."""
+    conf = "/etc/storage/dnsmasq/dnsmasq.conf"
+    post = "/etc/storage/post_iptables_script.sh"
+    dns_lines = ["# RR-FW BEGIN"] + [f"address=/{x}/0.0.0.0" for x in domains] + ["# RR-FW END"]
+    ipt = "iptables -I FORWARD -p tcp --dport 853 -j REJECT"
+    cmd = (f"touch {conf} ; sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {conf} ; "
+           f"[ -f {post} ] || printf '#!/bin/sh\\n' > {post} ; "
+           f"sed -i '/^# RR-FW BEGIN/,/^# RR-FW END/d' {post} ; "
+           "for _i in 1 2 3 4 5 ; do iptables -D FORWARD -p tcp --dport 853 -j REJECT 2>/dev/null || break ; done ; ")
+    if domains:
+        cmd += ("printf '%s\\n' " + " ".join(f"'{x}'" for x in dns_lines) + f" >> {conf} ; "
+                f"printf '%s\\n' '# RR-FW BEGIN' 'iptables -D FORWARD -p tcp --dport 853 -j REJECT 2>/dev/null' "
+                f"'{ipt}' '# RR-FW END' > /tmp/rrfw.blk ; sed -i '1r /tmp/rrfw.blk' {post} ; "
+                f"chmod +x {post} ; {ipt} ; ")
+    cmd += "mtd_storage.sh save >/dev/null 2>&1 ; restart_dhcpd >/dev/null 2>&1 ; sleep 2 ; "
+    probe = domains[0] if domains else "tiktok.com"
+    cmd += (f"echo FW_OK ; echo \"FW_N:$(grep -c '^address=/.*/0.0.0.0' {conf})\" ; "
+            f"echo \"FW_NS:$(nslookup {probe} 127.0.0.1 2>/dev/null | tail -n 2 | tr '\\n' ' ')\"")
+    return cmd
+
+
+def fw_parse(out: str) -> dict:
+    r = {"ok": "FW_OK" in (out or ""), "n": 0, "ns": ""}
+    for line in (out or "").splitlines():
+        if line.startswith("FW_N:"):
+            try:
+                r["n"] = int(line[5:].strip() or 0)
+            except ValueError:
+                pass
+        elif line.startswith("FW_NS:"):
+            r["ns"] = line[6:].strip()
+    return r
+
+
+def fw_apply_one(cn: str, d: dict = None) -> tuple:
+    """(ok, text). Pushes this router's desired state; remembers its hash."""
+    d = d or fw_load()
+    doms = fw_desired(cn, d)
+    try:
+        ok, out = router_ssh_exec(cn, fw_router_cmd(doms), 40)
+    except Exception as e:
+        ok, out = False, str(e)
+    p = fw_parse(out)
+    if ok and p["ok"]:
+        _fw_state_set(cn, fw_hash(doms))
+        if doms:
+            blocked = "0.0.0.0" in p["ns"]
+            return True, (f"блок {len(doms)} доменов, проверка {doms[0]} → "
+                          + ("0.0.0.0 ✅" if blocked else f"⚠️ {p['ns'] or 'нет ответа'}"))
+        return True, "блок снят"
+    return False, (out or "нет ответа")[-200:]
+
+
+def fw_out_of_sync() -> list:
+    """Routers whose applied state differs from what they should have."""
+    d, st = fw_load(), _fw_state()
+    out = []
+    for cn in load_routers():
+        want = fw_hash(fw_desired(cn, d))
+        if st.get(cn, "") != want:
+            out.append(cn)
+    return sorted(out, key=_natural_key)
+
+
+async def fw_watch(app):
+    """Bring routers that were offline (or new, or out of scope now) in line."""
+    await asyncio.sleep(180)
+    while True:
+        try:
+            todo = fw_out_of_sync()
+            if todo:
+                routers = load_routers()
+                online = get_online_clients() | {cn for cn, v in routers.items()
+                                                 if v.get("vpn_type") == "pptp"}
+                d = fw_load()
+                for cn in todo:
+                    if cn in online:
+                        await asyncio.to_thread(fw_apply_one, cn, d)
+        except Exception as e:
+            logger.warning("fw_watch: %s", e)
+        await asyncio.sleep(FW_CHECK_S)
+
+
+def _fw_text_kb(note: str = ""):
+    d = fw_load()
+    scope = fw_routers_in_scope(d)
+    todo = fw_out_of_sync()
+    where = (f"🌍 все роутеры ({len(scope)})" if d["scope"] == "all"
+             else f"🧪 только тест-роутер <b>{escape(d.get('test_router') or '—')}</b>"
+                  + ("" if scope else " ⚠️ не найден"))
+    lines = ["🧱 <b>Файрвол</b>", f"Где действует: {where}", ""]
+    kb = []
+    for kind, title in (("block", "🚫 Заблокировано"), ("bypass", "↪️ В обход VPN")):
+        lines.append(f"<b>{title}</b>")
+        for key, v in d["lists"].items():
+            if v.get("kind") != kind:
+                continue
+            state = "✅ вкл" if v.get("on") else "❌ выкл"
+            extra = " · <i>пока не применяется — нужна проверка роутера</i>" if kind == "bypass" else ""
+            lines.append(f"  {v.get('icon', '')} {escape(v['name'])}: {state} · {len(v.get('domains', []))} доменов{extra}")
+            kb.append([InlineKeyboardButton(f"{v.get('icon', '')} {v['name']}: {'✅ вкл' if v.get('on') else '❌ выкл'}",
+                                            callback_data=f"fw_t:{key}"),
+                       InlineKeyboardButton("📋 Домены", callback_data=f"fw_l:{key}")])
+        lines.append("")
+    lines.append("Синхронизация: " + ("✅ все роутеры в порядке" if not todo else
+                 f"⏳ ждут применения: {len(todo)} ({', '.join(escape(c) for c in todo[:8])}"
+                 f"{'…' if len(todo) > 8 else ''}) — бот применит, как только будут в сети"))
+    if note:
+        lines += ["", note]
+    kb.append([InlineKeyboardButton("🧪 Только тест-роутер" if d["scope"] == "all" else "🌍 Включить для всех",
+                                    callback_data="fw_scope")])
+    kb.append([InlineKeyboardButton(f"🧪 Тест-роутер: {d.get('test_router') or '—'}", callback_data="fw_tr"),
+               InlineKeyboardButton("🔍 Проверить для обхода", callback_data="fw_probe")])
+    kb.append([InlineKeyboardButton("🔄 Применить сейчас", callback_data="fw_apply"),
+               InlineKeyboardButton("🏠 Меню", callback_data="home")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+
+async def fw_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    text, kb = _fw_text_kb(note)
+    await safe_edit_text(update.callback_query, context, text, parse_mode="HTML", reply_markup=kb)
+
+
+async def fw_apply_now(update: Update, context: ContextTypes.DEFAULT_TYPE, cns: list = None):
+    """Push to routers out of sync (or the given ones) that are online now."""
+    q = update.callback_query
+    d = fw_load()
+    todo = cns if cns is not None else fw_out_of_sync()
+    routers = load_routers()
+    online = get_online_clients() | {cn for cn, v in routers.items() if v.get("vpn_type") == "pptp"}
+    res_ok, res_bad, res_off = [], [], []
+    for i, cn in enumerate(todo, 1):
+        if cn not in online:
+            res_off.append(cn)
+            continue
+        try:
+            await safe_edit_text(q, context, f"🧱 Применяю {i}/{len(todo)} — <b>{escape(cn)}</b>...",
+                                 parse_mode="HTML")
+        except Exception:
+            pass
+        ok, txt = await asyncio.to_thread(fw_apply_one, cn, d)
+        (res_ok if ok else res_bad).append(f"{escape(cn)}: {escape(txt)}")
+    lines = []
+    if res_ok:
+        lines.append("✅ " + "\n✅ ".join(res_ok))
+    if res_bad:
+        lines.append("❌ " + "\n❌ ".join(res_bad))
+    if res_off:
+        lines.append(f"⏳ Оффлайн, применю позже: {', '.join(escape(c) for c in res_off)}")
+    await fw_menu(update, context, "\n".join(lines) or "Нечего применять — всё в порядке.")
+
+
+async def fw_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
+    d = fw_load()
+    v = d["lists"].get(key)
+    if not v:
+        await fw_menu(update, context); return
+    v["on"] = not v.get("on")
+    fw_save(d)
+    if v.get("kind") == "bypass":
+        await fw_menu(update, context, "↪️ Сохранено. Обход начнёт работать после проверки роутера "
+                                       "(«🔍 Проверить для обхода») и следующего обновления бота.")
+        return
+    await fw_apply_now(update, context, [c for c in fw_out_of_sync()])
+
+
+async def fw_scope_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = fw_load()
+    d["scope"] = "test" if d["scope"] == "all" else "all"
+    fw_save(d)
+    if d["scope"] == "all":
+        await fw_menu(update, context, "🌍 Теперь для всех роутеров. Нажми «🔄 Применить сейчас» — "
+                                       "или бот сам разошлёт в течение 5 минут.")
+    else:
+        await fw_apply_now(update, context)
+
+
+async def fw_list(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
+    v = fw_load()["lists"].get(key)
+    if not v:
+        await fw_menu(update, context); return
+    text = (f"{v.get('icon', '')} <b>{escape(v['name'])}</b> — "
+            f"{'блок' if v['kind'] == 'block' else 'в обход VPN'}\n\n"
+            + "\n".join(f"<code>{escape(x)}</code>" for x in v.get("domains", []))
+            + "\n\n<i>Поддомены тоже входят: tiktok.com = www.tiktok.com, m.tiktok.com…</i>")
+    await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Файрвол", callback_data="fw_menu")]]))
+
+
+async def fw_test_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_fw_router'] = True
+    await safe_edit_text(update.callback_query, context,
+        "🧪 Имя тест-роутера (на нём файрвол проверяется первым), например <code>pop</code>:",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="fw_menu")]]))
+
+
+async def fw_test_router_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_fw_router', None)
+    name = (update.message.text or "").strip()
+    cn = {c.lower(): c for c in load_routers()}.get(name.lower())
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🧱 Файрвол", callback_data="fw_menu")]])
+    if not cn:
+        await update.message.reply_text(f"Роутера «{escape(name)}» нет.", parse_mode="HTML", reply_markup=kb)
+        return
+    d = fw_load(); d["test_router"] = cn; fw_save(d)
+    await update.message.reply_text(f"✅ Тест-роутер: <b>{escape(cn)}</b>", parse_mode="HTML", reply_markup=kb)
+
+
+FW_PROBE_CMD = (
+    "echo \"IPSET: $(ipset -v 2>&1 | head -1)\" ; "
+    "echo \"IPSET_DNSMASQ: $(dnsmasq --version 2>&1 | grep -io 'no-ipset\\|ipset' | head -1)\" ; "
+    "echo \"IP_RULE: $(ip rule 2>&1 | head -4 | tr '\\n' ';')\" ; "
+    "echo \"MANGLE: $(iptables -t mangle -L PREROUTING -n 2>&1 | head -1)\" ; "
+    "echo \"XT_SET: $(iptables -m set -h 2>&1 | grep -c match-set)\" ; "
+    "echo \"VPNC_DGW: $(nvram get vpnc_dgw)\" ; "
+    "echo \"WAN_IF: $(nvram get wan0_ifname_t) GW: $(nvram get wan0_gateway) $(nvram get wan_gateway)\" ; "
+    "echo \"ROUTES: $(ip route 2>&1 | head -8 | tr '\\n' ';')\" ; "
+    "echo \"TABLES: $(ls /etc/iproute2 2>&1 | tr '\\n' ' ')\" ; "
+    "echo \"MODS: $(lsmod 2>/dev/null | grep -E 'ip_set|xt_set|xt_mark|xt_connmark' | awk '{print $1}' | tr '\\n' ' ')\""
+)
+
+
+async def fw_probe(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    d = fw_load()
+    cn = {c.lower(): c for c in load_routers()}.get((d.get("test_router") or "").lower())
+    if not cn:
+        await fw_menu(update, context, "⚠️ Тест-роутер не найден — задай его."); return
+    await safe_edit_text(q, context, f"🔍 Проверяю <b>{escape(cn)}</b>...", parse_mode="HTML")
+    try:
+        ok, out = await asyncio.to_thread(router_ssh_exec, cn, FW_PROBE_CMD, 30)
+    except Exception as e:
+        ok, out = False, str(e)
+    await safe_edit_text(q, context,
+        f"🔍 <b>{escape(cn)}</b> — что умеет роутер для обхода VPN:\n<pre>{escape((out or '')[-3000:])}</pre>\n"
+        "Пришли этот экран в чат — по нему сделаю обход.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("◀️ Файрвол", callback_data="fw_menu")]]))
+
+
+# =====================================================================
 #  SHAPING WATCH — catch a shaped front IP by speed, not by blocking
 # =====================================================================
 # Auto IP only notices a front that is blocked (ping fails). A shaped IP
@@ -26155,6 +26514,7 @@ def main():
     loop.create_task(tunnel_watchdog(app))
     loop.create_task(ipsrc_pending_watcher(app))
     loop.create_task(shaping_watch(app))
+    loop.create_task(fw_watch(app))
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
     loop.create_task(aeza_account_watch(app))
