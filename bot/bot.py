@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.34"
+BOT_VERSION = "HYBRID OVPN+RR v2.35"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20831,6 +20831,10 @@ FW_DEFAULT = {
             "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "tiktokw.us",
             "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ttwstatic.com",
             "musical.ly", "muscdn.com"]},
+        # Apple's own CDN (aaplimg.com sits in Apple's 17.0.0.0/8, not shared
+        # with blocked services the way Google's caches are) + the update catalog
+        "apple": {"kind": "bypass", "name": "Обновления Apple", "icon": "🍎", "on": False, "scope": "test",
+                  "domains": ["aaplimg.com", "mesu.apple.com"]},
     },
 }
 FW_BYPASS_SCRIPT = "/etc/storage/rr_bypass.sh"
