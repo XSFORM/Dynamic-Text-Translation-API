@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.49"
+BOT_VERSION = "HYBRID OVPN+RR v2.50"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8948,6 +8948,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_text(update.callback_query, context, "⚠️ Ни один роутер не выбран.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_menu')]]))
+    elif data == 'ssh_speed_gmulti':
+        context.user_data['speed_gsel'] = []
+        await ssh_speed_gmulti_select(update, context)
+    elif data.startswith('ssh_speed_gtog:'):
+        gid = data[len('ssh_speed_gtog:'):]
+        sel = context.user_data.get('speed_gsel', [])
+        if gid in sel:
+            sel.remove(gid)
+        else:
+            sel.append(gid)
+        context.user_data['speed_gsel'] = sel
+        await ssh_speed_gmulti_select(update, context)
+    elif data == 'ssh_speed_gmulti_go':
+        targets = speed_groups_targets(context.user_data.get('speed_gsel', []))
+        if targets:
+            await _do_speedtest(update.callback_query, context, targets)
+        else:
+            await safe_edit_text(update.callback_query, context,
+                "⚠️ Не выбрано ни одной группы с роутерами в сети.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_gmulti')]]))
     elif data == 'ssh_speed_again':
         online = get_online_clients()
         targets = [cn for cn in context.user_data.get('speed_last', []) if cn in online]
@@ -11473,7 +11494,8 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                                  callback_data=f'ssh_speed_grp:{gid}'))
     kb += [
         [InlineKeyboardButton("🖥 Один роутер", callback_data='ssh_speed_one')],
-        [InlineKeyboardButton("☑️ Несколько роутеров", callback_data='ssh_speed_multi')],
+        [InlineKeyboardButton("☑️ Несколько роутеров", callback_data='ssh_speed_multi'),
+         InlineKeyboardButton("☑️ Несколько групп", callback_data='ssh_speed_gmulti')],
         [InlineKeyboardButton(f"🏢 АГТС ({isp_cnt['agts']})", callback_data='ssh_speed_isp:agts'),
          InlineKeyboardButton(f"📡 Телеком ({isp_cnt['telekom']})", callback_data='ssh_speed_isp:telekom')],
     ]
@@ -11497,6 +11519,43 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Онлайн: <b>{online_count}</b> / {len(routers)}",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
+
+
+def speed_groups_targets(gids, ipg=None, online=None) -> list:
+    """Online routers of the chosen groups, group by group, no repeats."""
+    ipg = load_ip_groups() if ipg is None else ipg
+    online = get_online_clients() if online is None else online
+    out = []
+    for gid in gids:
+        for cn in sorted(ipg.get(gid, {}).get("routers", []), key=_natural_key):
+            if cn in online and cn not in out:
+                out.append(cn)
+    return out
+
+
+async def ssh_speed_gmulti_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Multi-select IP groups for one speed test run."""
+    q = update.callback_query
+    ipg = load_ip_groups()
+    online = get_online_clients()
+    sel = [g for g in context.user_data.get('speed_gsel', []) if g in ipg]
+    context.user_data['speed_gsel'] = sel
+    btns = []
+    for gid, g in sorted(ipg.items(), key=lambda kv: _natural_key(kv[1].get('name', kv[0]))):
+        if not g.get("routers"):
+            continue
+        n = sum(1 for cn in g["routers"] if cn in online)
+        mark = "☑️" if gid in sel else "☐"
+        btns.append(InlineKeyboardButton(f"{mark} {g.get('name', gid)} ({n})",
+                                         callback_data=f'ssh_speed_gtog:{gid}'))
+    kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    n_routers = len(speed_groups_targets(sel, ipg, online))
+    kb.append([InlineKeyboardButton(f"▶️ Запустить ({len(sel)} гр. · {n_routers} роут.)",
+                                    callback_data='ssh_speed_gmulti_go')])
+    kb.append([InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_menu')])
+    await safe_edit_text(q, context,
+        "📶 <b>Спидтест по группам</b>\nОтметь группы — замер пройдёт по всем их онлайн-роутерам.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def ssh_speed_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11601,7 +11660,8 @@ def _speed_done_kb(context, targets: list):
     context.user_data['speed_last'] = list(targets)
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🖥 Другой роутер", callback_data='ssh_speed_one'),
-         InlineKeyboardButton("☑️ Несколько", callback_data='ssh_speed_multi')],
+         InlineKeyboardButton("☑️ Несколько", callback_data='ssh_speed_multi'),
+         InlineKeyboardButton("👥 Группы", callback_data='ssh_speed_gmulti')],
         [InlineKeyboardButton("🔁 Повторить", callback_data='ssh_speed_again'),
          InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')],
     ])
