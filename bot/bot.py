@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.47"
+BOT_VERSION = "HYBRID OVPN+RR v2.48"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7432,6 +7432,7 @@ def get_main_keyboard():
          InlineKeyboardButton("🔍 Сеть", callback_data='menu_network')],
         [InlineKeyboardButton("🧮 Пул IP", callback_data='ipc_menu'),
          InlineKeyboardButton("🧱 Файрвол", callback_data='fw_menu')],
+        [InlineKeyboardButton("👁 Мониторинг", callback_data='mon_pick')],
         [InlineKeyboardButton("⚙️ Система", callback_data='menu_system'),
          InlineKeyboardButton("❓ Помощь", callback_data='help')],
     ]
@@ -9758,6 +9759,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await lim_clear(update, context, True)
     elif data == 'ipc_menu':
         await ipc_menu(update, context)
+    elif data == 'mon_pick':
+        await mon_pick(update, context)
     elif data == 'fw_menu':
         await fw_menu(update, context)
     elif data.startswith('fw_t:'):
@@ -9778,6 +9781,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_apply_now(update, context)
     elif data.startswith('ipc_run:'):
         asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
+    elif data == 'shp_dnscap':
+        st = _shp_load(); st["dns_capture"] = not st.get("dns_capture", True); _shp_save(st)
+        await shp_menu(update, context)
     elif data == 'ipc_toggle':
         st = _shp_load(); st["ipc_on"] = not st.get("ipc_on", True); _shp_save(st)
         await ipc_menu(update, context)
@@ -13447,11 +13453,9 @@ def _categorize_domain(domain: str) -> str:
                 return cat
     return ""
 
-async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
-    """Show DNS activity from router syslog, grouped by device and category."""
-    q = update.callback_query
-    await safe_edit_text(q, context, f"👁 Читаю DNS-лог на <b>{cn}</b>...", parse_mode="HTML")
-    # Auto-enable log-queries if not present, then read DNS log + device names
+def dns_monitor_report(cn: str) -> dict:
+    """Blocking. Read the router's DNS log (switching it on if needed) and
+    build the per-device report. {"ok", "err", "just_enabled", "empty", "text"}."""
     cmd = (
         # Check and enable log-queries if missing
         "if ! grep -q '^log-queries' /etc/storage/dnsmasq/dnsmasq.conf 2>/dev/null; then "
@@ -13475,14 +13479,9 @@ async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
     )
     ok, out = router_ssh_exec(cn, cmd)
     if not ok:
-        kb = [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]
-        await q.message.edit_text(f"❌ Ошибка: {out}", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-        return
+        return {"ok": False, "err": out, "just_enabled": False, "empty": True, "text": ""}
     just_enabled = "DNS_LOG_ENABLED" in out
     out = out.replace("DNS_LOG_ENABLED", "").strip()
-    # Split output into sections
-    devnames_data = ""
-    dns_data = ""
     section = ""
     sections = {"devnames": [], "arp": [], "dns": []}
     for line in out.split('\n'):
@@ -13494,7 +13493,6 @@ async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
             section = "dns"; continue
         if section:
             sections[section].append(line)
-    # Build IP→name mapping from DHCP leases
     ip_names = {}
     for nl in sections["devnames"]:
         nparts = nl.split(',')
@@ -13505,18 +13503,7 @@ async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
                 ip_names[lease_ip] = lease_name
     dns_lines = "\n".join(sections["dns"]).strip()
     if not dns_lines:
-        msg = f"👁 <b>Мониторинг {cn}</b>\n\n"
-        if just_enabled:
-            msg += "✅ DNS-логирование включено!\nЛог пока пуст — данные появятся через 1-2 минуты.\nНажмите «Обновить» чуть позже."
-        else:
-            msg += "DNS-лог пуст — устройства пока не делали запросов."
-        kb = [
-            [InlineKeyboardButton("🔄 Обновить", callback_data=f'ssh_monitor:{cn}')],
-            [InlineKeyboardButton("🔇 Отключить логирование", callback_data=f'ssh_monitor_off:{cn}')],
-            [InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')],
-        ]
-        await q.message.edit_text(msg, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-        return
+        return {"ok": True, "err": "", "just_enabled": just_enabled, "empty": True, "text": ""}
     # Parse DNS data: {ip: {category: count}}
     devices = {}  # ip -> {cat -> count, "_other" -> [(domain, count)]}
     for line in dns_lines.split('\n'):
@@ -13546,10 +13533,7 @@ async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
                 devices[dev_ip][key] = []
             devices[dev_ip][key].append((domain, count))
     if not devices:
-        kb = [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]
-        await q.message.edit_text(f"👁 <b>Мониторинг {cn}</b>\n\nНет данных.", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(kb))
-        return
+        return {"ok": True, "err": "", "just_enabled": just_enabled, "empty": True, "text": ""}
     # Build output
     parts = [f"👁 <b>Мониторинг {cn}</b>\n"]
     # Sort devices by total query count (most active first)
@@ -13579,17 +13563,50 @@ async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
                 short = dom if len(dom) <= 30 else dom[:27] + "..."
                 parts.append(f"  🔹 {short}: {cnt}")
     text = "\n".join(parts)
-    # Trim if too long for Telegram (4096 chars max)
-    if len(text) > 4000:
-        text = text[:3990] + "\n..."
+    return {"ok": True, "err": "", "just_enabled": just_enabled, "empty": False, "text": text}
+
+
+async def ssh_dns_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    """Show DNS activity from router syslog, grouped by device and category."""
+    q = update.callback_query
+    await safe_edit_text(q, context, f"👁 Читаю DNS-лог на <b>{cn}</b>...", parse_mode="HTML")
+    r = await asyncio.to_thread(dns_monitor_report, cn)
     kb = [
-        [InlineKeyboardButton("🔄 Обновить", callback_data=f'ssh_monitor:{cn}')],
+        [InlineKeyboardButton("🔄 Обновить", callback_data=f'ssh_monitor:{cn}'),
+         InlineKeyboardButton("👁 Другой роутер", callback_data='mon_pick')],
         [InlineKeyboardButton("🔇 Отключить логирование", callback_data=f'ssh_monitor_off:{cn}')],
         [InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')],
     ]
-    await q.message.edit_text(text, parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=InlineKeyboardMarkup(kb))
+    if not r["ok"]:
+        await q.message.edit_text(f"❌ Ошибка: {escape(r['err'][:500])}", parse_mode="HTML",
+                                  reply_markup=InlineKeyboardMarkup(kb))
+        return
+    if r["empty"]:
+        msg = f"👁 <b>Мониторинг {cn}</b>\n\n"
+        msg += ("✅ DNS-логирование включено!\nЛог пока пуст — данные появятся через 1-2 минуты.\n"
+                "Нажмите «Обновить» чуть позже." if r["just_enabled"] else
+                "DNS-лог пуст — устройства пока не делали запросов.")
+        await q.message.edit_text(msg, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    text = r["text"]
+    if len(text) > 4000:
+        text = text[:3990] + "\n..."
+    await q.message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True,
+                              reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def mon_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Main-menu «👁 Мониторинг»: pick an online router."""
+    routers = load_routers()
+    online = get_online_clients()
+    names = [cn for cn in sorted(routers, key=_natural_key) if cn in online]
+    kb = [[InlineKeyboardButton(f"🟢 {cn}", callback_data=f'ssh_monitor:{cn}') for cn in names[i:i + 3]]
+          for i in range(0, len(names), 3)]
+    kb.append([InlineKeyboardButton("🏠 Меню", callback_data='home')])
+    await safe_edit_text(update.callback_query, context,
+        f"👁 <b>Мониторинг</b> — кто чем занят (DNS-лог). Онлайн: {len(names)}",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
 
 async def ssh_dns_monitor_off(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
     """Disable DNS logging (log-queries) on router."""
@@ -22391,6 +22408,53 @@ async def shaping_watch(app):
         await asyncio.sleep(max(60, max(5, interval) * 60 - (time.time() - started)))
 
 
+SHP_DNS_DELAY_S = 300      # routers move to the new IP, SSH and phones come back
+SHP_DNS_DIR = "/root/monitor_bot/shaping_dns"
+SHP_DNS_KEEP = 150
+
+
+async def shp_dns_capture(app, title: str, ip: str, members: list):
+    """5 min after a shaping: read the DNS log of every router of the group
+    and keep it — who was doing what when the IP got shaped. Sent as a file
+    without sound; files are kept on the server too."""
+    await asyncio.sleep(SHP_DNS_DELAY_S)
+    try:
+        import html as _html
+        online = get_online_clients()
+        stamp = datetime.now(TM_TZ)
+        out = [f"DNS-лог после шейпинга: {title} · {ip} · {stamp.strftime('%d.%m.%Y %H:%M')}",
+               "(запросы из системного журнала роутера — примерно последние десятки минут)", ""]
+        for cn in sorted(members, key=_natural_key):
+            out.append(f"===== {cn} =====")
+            if cn not in online:
+                out += ["не в сети", ""]
+                continue
+            r = await asyncio.to_thread(dns_monitor_report, cn)
+            if not r["ok"]:
+                out += [f"ошибка: {r['err'][:200]}", ""]
+            elif r["empty"]:
+                out += ["DNS-лог только что включён — данных ещё нет" if r["just_enabled"] else "лог пуст", ""]
+            else:
+                out += [_html.unescape(re.sub(r"<[^>]+>", "", r["text"])), ""]
+        body = "\n".join(out) + "\n"
+        os.makedirs(SHP_DNS_DIR, exist_ok=True)
+        safe = re.sub(r"[^\w.-]+", "_", title, flags=re.UNICODE).strip("_") or "group"
+        fname = f"dns_{stamp.strftime('%Y%m%d_%H%M')}_{safe}.txt"
+        with open(os.path.join(SHP_DNS_DIR, fname), "w", encoding="utf-8") as f:
+            f.write(body)
+        old = sorted(os.listdir(SHP_DNS_DIR))
+        for x in old[:-SHP_DNS_KEEP]:
+            try:
+                os.remove(os.path.join(SHP_DNS_DIR, x))
+            except OSError:
+                pass
+        await app.bot.send_document(ADMIN_ID, document=InputFile(body.encode("utf-8"), filename=fname),
+                                    filename=fname, disable_notification=True,
+                                    caption=f"👁 DNS-лог после шейпинга: {title} · {ip}")
+    except Exception as e:
+        logger.warning("shp_dns_capture %s: %s", title, e)
+
+
 async def _shp_pass(app, st: dict, only=None):
     """only: a set of keys = a quick re-check of the suspects, not a full pass."""
     online = get_online_clients()
@@ -22486,6 +22550,11 @@ async def _shp_pass(app, st: dict, only=None):
         _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
                       "traffic_gb": round(traffic, 2), "routers": len(members),
                       "probes": probes, "action": action})
+        if st.get("dns_capture", True):
+            try:   # never let the log capture break the pass
+                asyncio.create_task(shp_dns_capture(app, title, ip, list(members)))
+            except Exception as e:
+                logger.warning("dns capture not started: %s", e)
         st["alerted"][key] = ip
         shp_mark_shaped(ip)
         st["strikes"][key] = 0
@@ -22570,6 +22639,8 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton(f"✅ Подтверждение: {1 if st.get('confirm') == 1 else 2} замер"
                               + ("" if st.get("confirm") == 1 else "а"), callback_data="shp_confirm")],
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
+        [InlineKeyboardButton(f"👁 DNS-лог после шейпинга: {'вкл' if st.get('dns_capture', True) else 'выкл'}",
+                              callback_data="shp_dnscap")],
         [InlineKeyboardButton("🔬 Проверить IP на шейпинг", callback_data="ipc_menu")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
