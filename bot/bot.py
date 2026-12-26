@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.44"
+BOT_VERSION = "HYBRID OVPN+RR v2.45"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8201,6 +8201,9 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
     if context.user_data.get('await_ipg_new'):
         await ipg_new_got(update, context)
         return
+    if context.user_data.get('await_ipg_ren'):
+        await ipg_rename_got(update, context)
+        return
     if context.user_data.get('await_ipg_ip'):
         gid = context.user_data.pop('await_ipg_ip')
         await ipg_set_ip(update.message, context, gid, update.message.text.strip())
@@ -9915,6 +9918,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_switch_isp(update, context, "telekom")
     elif data == 'ipg_menu':
         await ipg_menu(update, context)
+    elif data.startswith('ipg_ren:'):
+        await ipg_rename_start(update, context, data[len('ipg_ren:'):])
     elif data == 'ipg_new':
         await ipg_new_start(update, context)
     elif data == 'shp_menu':
@@ -20758,7 +20763,8 @@ def _ipg_text_kb(gid: str):
             f"Лимит скорости: <b>{lim_fmt(lim_load()['groups'].get(gid))}</b>\n" +
             ("\n".join(rlines) if rlines else "  <i>пусто</i>"))
     kb = [
-        [InlineKeyboardButton("☑️ Роутеры группы", callback_data=f'ipg_sel:{gid}')],
+        [InlineKeyboardButton("☑️ Роутеры группы", callback_data=f'ipg_sel:{gid}'),
+         InlineKeyboardButton("✏️ Переименовать", callback_data=f'ipg_ren:{gid}')],
         [InlineKeyboardButton("🌐 Сменить IP группы" if g.get("ip") else "🌐 Задать IP группы",
                               callback_data=f'ipg_ip:{gid}')]]
     if g.get("ip"):
@@ -20772,6 +20778,9 @@ def _ipg_text_kb(gid: str):
     return text, kb
 
 
+IPG_LIST_NAMES = 6     # router names shown per group in the list; more — in the group itself
+
+
 async def ipg_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     groups = load_ip_groups()
@@ -20782,6 +20791,11 @@ async def ipg_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = []
     for gid, g in sorted(groups.items()):
         n = len(g.get("routers", []))
+        rs = sorted(g.get("routers", []), key=_natural_key)
+        who = (", ".join(escape(c) for c in rs) if n <= IPG_LIST_NAMES
+               else ", ".join(escape(c) for c in rs[:IPG_LIST_NAMES]) + f" … ещё {n - IPG_LIST_NAMES}")
+        lines.append(f"👥 <b>{escape(g.get('name', gid))}</b> · <code>{g.get('ip') or 'IP не задан'}</code>\n"
+                     f"     {who or '<i>пусто</i>'}")
         kb.append([InlineKeyboardButton(
             f"👥 {g.get('name', gid)} · {n} роут. · {g.get('ip') or 'IP не задан'}",
             callback_data=f'ipg_view:{gid}')])
@@ -20819,6 +20833,39 @@ async def ipg_view(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str)
     text, kb = _ipg_text_kb(gid)
     await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
                          reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipg_rename_start(update: Update, context: ContextTypes.DEFAULT_TYPE, gid: str):
+    g = load_ip_groups().get(gid)
+    if not g:
+        await ipg_menu(update, context); return
+    _clear_awaits(context)
+    context.user_data['await_ipg_ren'] = gid
+    await safe_edit_text(update.callback_query, context,
+        f"✏️ Новое имя для группы <b>{escape(g.get('name', gid))}</b> (до 20 знаков, можно кириллицу):\n"
+        f"<i>Файл IP группы и настройки роутеров не меняются — только имя в боте.</i>",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data=f'ipg_view:{gid}')]]))
+
+
+async def ipg_rename_got(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    gid = context.user_data.pop('await_ipg_ren', None)
+    name = re.sub(r"\s+", " ", (update.message.text or "").strip())
+    groups = load_ip_groups()
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("👥 Группа", callback_data=f'ipg_view:{gid}')]])
+    if gid not in groups:
+        await update.message.reply_text("Группа не найдена.", reply_markup=back); return
+    if not (1 <= len(name) <= 20) or any(ch in name for ch in "<>&\n"):
+        await update.message.reply_text("❌ Имя: 1–20 знаков, без < > &.", reply_markup=back); return
+    if any(g.get("name", k).lower() == name.lower() for k, g in groups.items() if k != gid):
+        await update.message.reply_text("❌ Такое имя уже есть у другой группы.", reply_markup=back); return
+    old = groups[gid].get("name", gid)
+    groups[gid]["name"] = name
+    save_ip_groups(groups)
+    rr_append_history(f"GROUP-{gid}: имя {old} -> {name}")
+    text, kb = _ipg_text_kb(gid)
+    await update.message.reply_text(f"✅ {escape(old)} → <b>{escape(name)}</b>\n\n" + text,
+                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def ipg_new_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
