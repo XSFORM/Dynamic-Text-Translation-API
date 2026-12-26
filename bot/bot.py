@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.43"
+BOT_VERSION = "HYBRID OVPN+RR v2.44"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9759,6 +9759,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ipc_menu(update, context)
     elif data == 'ipc_router':
         await ipc_router_start(update, context)
+    elif data == 'ipc_router2':
+        await ipc_router_start(update, context, second=True)
     elif data == 'shp_thr':
         st = _shp_load()
         cur = st.get("threshold", 1.5)
@@ -21868,6 +21870,27 @@ SHAPING_SWAP_DELAY_S = 120   # keep the shaped IP alive while routers move off i
 shp_swap_pending = set()     # shaped IPs waiting for that delay: never a spare
 
 
+async def _shp_keep_after_recheck(ip: str) -> bool:
+    """The last chance before the hosting swap — once swapped the address is
+    gone for good. True = the IP is clean after all: keep it as a spare."""
+    if not _shp_load().get("ipc_on", True):
+        return False
+    try:
+        dual = await asyncio.wait_for(asyncio.to_thread(ipc_check_dual, ip), timeout=110)
+    except Exception:
+        return False
+    if dual.get("verdict") != "clean":
+        return False
+    shp_unmark_shaped(ip)
+    rr_append_history(f"SHAPING: {ip} не меняю у хостинга — чистый ({dual['detail']})")
+    if _aws_app:
+        await admin_notify(_aws_app.bot, ADMIN_ID,
+            f"ℹ️ <code>{ip}</code> перед заменой у хостинга оказался чистым "
+            f"({escape(dual['detail'])}) — оставлен запасным.",
+            parse_mode="HTML", disable_notification=True)
+    return True
+
+
 def _shp_swap_later(ip: str):
     """The group/ISP has already moved to a new IP. Routers pick it up on
     their next cron run (every minute), so the shaped address stays up for
@@ -21879,11 +21902,16 @@ def _shp_swap_later(ip: str):
     shp_swap_pending.add(ip)
 
     async def _later():
+        keep = False
         try:
             await asyncio.sleep(SHAPING_SWAP_DELAY_S)
+            keep = await _shp_keep_after_recheck(ip)
+        except Exception as e:
+            logger.warning("shaping re-check %s: %s", ip, e)   # a failed check never blocks the swap
         finally:
             shp_swap_pending.discard(ip)
-        host_swap_bg(ip, "shaping")
+        if not keep:
+            host_swap_bg(ip, "shaping")
     try:
         asyncio.get_running_loop().create_task(_later())
     except RuntimeError:
@@ -21956,13 +21984,13 @@ def ipc_parse(out: str):
     return max(0, s1 - s0) * 8 / IPC_WINDOW_S / 1e6, ""
 
 
-def ipc_check(ip: str) -> tuple:
+def ipc_check(ip: str, cn: str = None) -> tuple:
     """Blocking. (mbps or None, error). Needs the IP in the pool (SSH to the
     front) and the probe router online."""
     e = next((x for x in load_ip_pool() if x["ip"] == ip), None)
     if not e:
         return None, "IP нет в пуле Авто IP"
-    cn = _shp_load().get("ipc_router") or "ASTU"
+    cn = cn or _shp_load().get("ipc_router") or "ASTU"
     if cn not in load_routers():
         return None, f"роутера проверки «{cn}» нет в списке"
     if cn not in get_online_clients():
@@ -21976,6 +22004,38 @@ def ipc_check(ip: str) -> tuple:
     return ipc_parse(out)
 
 
+def ipc_routers() -> tuple:
+    st = _shp_load()
+    return (st.get("ipc_router") or "ASTU"), (st.get("ipc_router2") or "pop")
+
+
+def ipc_check_dual(ip: str) -> dict:
+    """Blocking. Check on two routers of different ISPs. One reading can lie
+    (ASTU once showed a new IP as shaped, and on that very IP ASTU itself
+    got 6 Мбит/с): shaped only if the second one agrees. Fast on the first =
+    clean, no second check needed. Returns {"verdict": "shaped"|"clean"|None,
+    "mbps", "err", "detail": "ASTU 0.6 · pop 4.1"}."""
+    thr = _shp_load().get("threshold", 1.5)
+    c1, c2 = ipc_routers()
+    m1, e1 = ipc_check(ip, c1)
+    if m1 is not None and m1 >= thr:
+        return {"verdict": "clean", "mbps": m1, "err": "", "detail": f"{c1} {m1:.1f}"}
+    if not c2 or c2 == c1:
+        if m1 is None:
+            return {"verdict": None, "mbps": None, "err": e1, "detail": f"{c1}: {e1}"}
+        return {"verdict": "shaped", "mbps": m1, "err": "", "detail": f"{c1} {m1:.1f}"}
+    m2, e2 = ipc_check(ip, c2)
+    d1 = f"{c1} {m1:.1f}" if m1 is not None else f"{c1}: {e1}"
+    d2 = f"{c2} {m2:.1f}" if m2 is not None else f"{c2}: {e2}"
+    detail = f"{d1} · {d2}"
+    if m2 is not None and m2 >= thr:
+        return {"verdict": "clean", "mbps": m2, "err": "", "detail": detail}
+    if m1 is None and m2 is None:
+        return {"verdict": None, "mbps": None, "err": e1, "detail": detail}
+    slow = [m for m in (m1, m2) if m is not None]
+    return {"verdict": "shaped", "mbps": max(slow), "err": "", "detail": detail}
+
+
 async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
     """After a hosting swap gave `ip` and the ping check passed: is it shaped
     already (someone else's shaped IP from the AWS pool)? -> "shaped" |
@@ -21984,24 +22044,25 @@ async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
     if not st.get("ipc_on", True):
         return "skip"
     try:
-        mbps, err = await asyncio.wait_for(asyncio.to_thread(ipc_check, ip), timeout=60)
+        dual = await asyncio.wait_for(asyncio.to_thread(ipc_check_dual, ip), timeout=110)
     except Exception as ex:
-        mbps, err = None, f"{type(ex).__name__}"
+        dual = {"verdict": None, "mbps": None, "err": type(ex).__name__, "detail": type(ex).__name__}
+    mbps, err = dual["mbps"], dual["err"]
     thr = st.get("threshold", 1.5)
     pre = f"[{attempt}] " if attempt else ""
     if say:
         try:
-            if mbps is None:
-                await say(f"{pre}⚠️ {ip}: скорость не проверена ({err}) — беру")
-            elif mbps < thr:
-                await say(f"{pre}🐌 {ip}: {mbps:.1f} Мбит/с — уже шейпнутый, дальше...")
+            if dual["verdict"] is None:
+                await say(f"{pre}⚠️ {ip}: скорость не проверена ({dual['detail']}) — беру")
+            elif dual["verdict"] == "shaped":
+                await say(f"{pre}🐌 {ip}: {dual['detail']} Мбит/с — уже шейпнутый, дальше...")
             else:
-                await say(f"{pre}✅ {ip}: {mbps:.1f} Мбит/с — без шейпинга")
+                await say(f"{pre}✅ {ip}: {dual['detail']} Мбит/с — без шейпинга")
         except Exception:
             pass
-    if mbps is None:
+    if dual["verdict"] is None:
         return "unknown"
-    if mbps < thr:
+    if dual["verdict"] == "shaped":
         shp_mark_shaped(ip)
         return "shaped"
     shp_unmark_shaped(ip)
@@ -22010,10 +22071,13 @@ async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
 
 async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
     st = _shp_load()
-    cn = st.get("ipc_router") or "ASTU"
-    online = cn in get_online_clients()
+    cn, cn2 = ipc_routers()
+    onl = get_online_clients()
+    online = cn in onl
     lines = ["🔬 <b>Проверить IP на шейпинг</b>",
-             f"Роутер проверки: <b>{escape(cn)}</b> {'🟢' if online else '🔴 не в сети'}",
+             f"Роутер проверки: <b>{escape(cn)}</b> {'🟢' if online else '🔴 не в сети'} · второй: "
+             f"<b>{escape(cn2)}</b> {'🟢' if cn2 in onl else '🔴 не в сети'}",
+             "<i>Медленно на первом → перепроверка на втором; шейпнутым IP считается, только если медленно на обоих.</i>",
              f"Фронт ~{IPC_WINDOW_S} с отдаёт поток {IPC_RATE_MBPS} Мбит/с на порт {IPC_PORT}, роутер качает "
              f"его напрямую (мимо VPN). Ниже {st.get('threshold', 1.5)} Мбит/с — IP шейпнутый.", ""]
     if note:
@@ -22034,9 +22098,10 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     rows.sort(key=lambda r: r[0])      # in use first, then spares, then swapping
     kb = [r[1] for r in rows]
     lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · 🐌 шейпнут недавно (6 ч не выдаётся) · ⏳ меняется")
-    kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router")])
-    kb.append([InlineKeyboardButton("✅ Проверять новые IP при замене" if st.get("ipc_on", True)
-                                    else "❌ Новые IP при замене не проверяются", callback_data="ipc_toggle")])
+    kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router"),
+               InlineKeyboardButton(f"🔬 Второй: {cn2}", callback_data="ipc_router2")])
+    kb.append([InlineKeyboardButton("✅ Проверка IP: новые, запасные, перед заменой" if st.get("ipc_on", True)
+                                    else "❌ IP не перепроверяются", callback_data="ipc_toggle")])
     n_free = sum(1 for r in rows if r[0] == 1)
     n_slow = sum(1 for x in load_ip_pool() if shp_recently_shaped(x["ip"]) and not ip_in_use(x["ip"]))
     lines.insert(1, f"Пул: <b>{len(rows)}</b> · 🟢 свободных <b>{n_free}</b> · 🐌 <b>{n_slow}</b>")
@@ -22048,29 +22113,31 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
 
 async def ipc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
     q = update.callback_query
-    await safe_edit_text(q, context, f"🔬 Проверяю <code>{ip}</code> (~15 с)...", parse_mode="HTML")
-    mbps, err = await asyncio.to_thread(ipc_check, ip)
+    await safe_edit_text(q, context, f"🔬 Проверяю <code>{ip}</code> (~15–30 с)...", parse_mode="HTML")
+    dual = await asyncio.to_thread(ipc_check_dual, ip)
+    mbps = dual["mbps"]
     thr = _shp_load().get("threshold", 1.5)
-    if mbps is not None:
-        (shp_mark_shaped if mbps < thr else shp_unmark_shaped)(ip)
-    if mbps is None:
-        text = f"⚠️ <code>{ip}</code>: проверка не удалась — {escape(err)}"
-    elif mbps < thr:
-        text = f"🐌 <code>{ip}</code>: <b>{mbps:.1f} Мбит/с</b> — похоже, IP шейпнутый (порог {thr})."
+    if dual["verdict"] == "shaped":
+        shp_mark_shaped(ip)
+        text = (f"🐌 <code>{ip}</code>: <b>{escape(dual['detail'])} Мбит/с</b> — IP шейпнутый "
+                f"(медленно на обоих, порог {thr}).")
+    elif dual["verdict"] == "clean":
+        shp_unmark_shaped(ip)
+        text = f"✅ <code>{ip}</code>: <b>{escape(dual['detail'])} Мбит/с</b> — чистый (порог {thr})."
     else:
-        text = f"✅ <code>{ip}</code>: <b>{mbps:.1f} Мбит/с</b> — чистый (порог {thr})."
+        text = f"⚠️ <code>{ip}</code>: проверка не удалась — {escape(dual['detail'])}"
     e = next((x for x in load_ip_pool() if x["ip"] == ip), {})
     kb = []
-    if mbps is not None and mbps < thr and (e.get("aws") or e.get("aeza")):
+    if dual["verdict"] == "shaped" and (e.get("aws") or e.get("aeza")):
         kb += aws_swap_buttons(ip, "aip_pgw_")
     kb.append([InlineKeyboardButton("🔬 Ещё раз", callback_data=f"ipc_run:{ip}")])
     kb.append([InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")])
     await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def ipc_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def ipc_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE, second: bool = False):
     _clear_awaits(context)
-    context.user_data['await_ipc_router'] = True
+    context.user_data['await_ipc_router'] = "ipc_router2" if second else "ipc_router"
     await safe_edit_text(update.callback_query, context,
         "🔬 Имя роутера для проверки IP (лучше пустой, без клиентов), например <code>ASTU</code>:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
@@ -22078,14 +22145,16 @@ async def ipc_router_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def ipc_router_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop('await_ipc_router', None)
+    key = context.user_data.pop('await_ipc_router', None)
+    context.user_data['await_ipc_router_key'] = key if key in ("ipc_router", "ipc_router2") else "ipc_router"
     name = (update.message.text or "").strip()
     cn = {c.lower(): c for c in load_routers()}.get(name.lower())
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔬 Проверка IP", callback_data="ipc_menu")]])
     if not cn:
         await update.message.reply_text(f"Роутера «{escape(name)}» нет.", parse_mode="HTML", reply_markup=kb)
         return
-    st = _shp_load(); st["ipc_router"] = cn; _shp_save(st)
+    which = context.user_data.pop('await_ipc_router_key', None) or "ipc_router"
+    st = _shp_load(); st[which] = cn; _shp_save(st)
     await update.message.reply_text(f"✅ Роутер проверки: <b>{escape(cn)}</b>", parse_mode="HTML", reply_markup=kb)
 
 
@@ -22285,8 +22354,32 @@ async def _shp_pass(app, st: dict, only=None):
         st["strikes"][key] = st["strikes"].get(key, 0) + 1
         if st["strikes"][key] < confirm or st["alerted"].get(key) == ip:
             continue
-        # Two slow passes in a row on this IP — report (and maybe act)
+        # Two slow passes in a row on this IP. The members' own line may be
+        # what is slow (dowlet09: a PS5 download filled it): ask the front
+        # directly, from two routers of other ISPs, before acting.
         gid = key[2:] if key.startswith("g:") else ""
+        if st.get("ipc_on", True):
+            try:
+                dual = await asyncio.wait_for(asyncio.to_thread(ipc_check_dual, ip), timeout=110)
+            except Exception:
+                dual = {"verdict": None}
+            if dual.get("verdict") == "clean":
+                st["strikes"][key] = 0
+                pr0 = ", ".join(f"{c} {m}" for c, m, _u in probes)
+                _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "false": True,
+                              "age_s": int(now - ((ipg.get(gid, {}).get("ip_since") if gid else None)
+                                                  or st["since"].get(ip, now))),
+                              "traffic_gb": round(_ip_traffic_gb(members), 2), "routers": len(members),
+                              "probes": probes,
+                              "action": f"ложное: IP чистый ({dual['detail']}) — не меняю"})
+                try:
+                    await admin_notify(app.bot, ADMIN_ID,
+                        f"ℹ️ <b>{escape(title)}</b> · <code>{ip}</code>: роутеры группы медленные ({escape(pr0)}), "
+                        f"но сам IP чистый ({escape(dual['detail'])}) — занята линия клиента. IP не меняю.",
+                        parse_mode="HTML", disable_notification=True)
+                except Exception:
+                    pass
+                continue
         since = (ipg.get(gid, {}).get("ip_since") if gid else None) or st["since"].get(ip, now)
         age = now - since
         traffic = _ip_traffic_gb(members)
@@ -22482,11 +22575,17 @@ def shp_log_text() -> str:
     for e in log:
         by.setdefault(e.get("title", "?"), []).append(e)
     out.append("СВОДКА: срабатываний · сколько жил IP (медиана / мин / макс) · роутеров")
-    for title, es in sorted(by.items(), key=lambda kv: -len(kv[1])):
+    for title, es_all in sorted(by.items(), key=lambda kv: -len([x for x in kv[1] if not x.get("false")])):
+        es = [x for x in es_all if not x.get("false")]
+        nf = len(es_all) - len(es)
+        tail = f" · ложных {nf}" if nf else ""
+        if not es:
+            out.append(f"  {title}: 0{tail}")
+            continue
         ages = sorted(x.get("age_s", 0) for x in es)
         med = ages[len(ages) // 2]
         out.append(f"  {title}: {len(es)} · {_fmt_age(med)} / {_fmt_age(ages[0])} / {_fmt_age(ages[-1])}"
-                   f" · {es[-1].get('routers', '?')}")
+                   f" · {es[-1].get('routers', '?')}{tail}")
     out += ["", "ВСЕ ЗАПИСИ (новые сверху):"]
     out += [_shp_log_line(e, html=False) for e in reversed(log)]
     return "\n".join(out) + "\n"
