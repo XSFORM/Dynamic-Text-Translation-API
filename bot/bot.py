@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.48"
+BOT_VERSION = "HYBRID OVPN+RR v2.49"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8948,6 +8948,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_text(update.callback_query, context, "⚠️ Ни один роутер не выбран.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_menu')]]))
+    elif data == 'ssh_speed_again':
+        online = get_online_clients()
+        targets = [cn for cn in context.user_data.get('speed_last', []) if cn in online]
+        if targets:
+            await _do_speedtest(update.callback_query, context, targets)
+        else:
+            await safe_edit_text(update.callback_query, context,
+                "⚠️ Роутеры прошлого замера сейчас не в сети.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')]]))
     elif data.startswith('ssh_speed_run:'):
         cn = data[len('ssh_speed_run:'):]
         await _do_speedtest(update.callback_query, context, [cn])
@@ -11585,6 +11595,18 @@ async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None
     return {"ok": False, "mbps": None, "cpu": None, "reason": reason, "udp": bool(vpn_ip)}
 
 
+def _speed_done_kb(context, targets: list):
+    """Buttons under a finished speed test: pick other routers right away
+    instead of walking SSH → Спидтест → Один роутер again."""
+    context.user_data['speed_last'] = list(targets)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🖥 Другой роутер", callback_data='ssh_speed_one'),
+         InlineKeyboardButton("☑️ Несколько", callback_data='ssh_speed_multi')],
+        [InlineKeyboardButton("🔁 Повторить", callback_data='ssh_speed_again'),
+         InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')],
+    ])
+
+
 async def _do_speedtest_timed(q_or_msg, context, targets: list):
     """Timed speed test: the router pulls for a fixed number of seconds.
 
@@ -11655,7 +11677,7 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             + _speed_tables(rows, isp_of))
     if len(text) > 4000:
         text = text[:3990] + "\n..."
-    await msg.edit_text(text, parse_mode="HTML")
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
 
 
 SPEED_BUSY_CPU = 70   # % — above this the result is "leftovers", not the line
@@ -11812,7 +11834,7 @@ async def _do_speedtest_stream(q_or_msg, context, targets: list):
             f"SSH-поток, {SPEED2_SECONDS}с на роутер, замер на приём\n\n{report}{summary}")
     if len(text) > 4000:
         text = text[:3990] + "\n..."
-    await msg.edit_text(text, parse_mode="HTML")
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
 
 
 def _speed2_human(mbps: float) -> str:
@@ -11965,7 +11987,7 @@ async def _do_speedtest(q_or_msg, context, targets: list):
     await msg.edit_text(
         f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
         f"Файл: {size_mb}MB через VPN ({backend_vpn_ip})\n\n{report}",
-        parse_mode="HTML")
+        parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
 
 
 # =====================================================================
