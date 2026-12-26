@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.42"
+BOT_VERSION = "HYBRID OVPN+RR v2.43"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -25995,15 +25995,19 @@ def fc_targets() -> dict:
     """{ip: {"label", "ssh_user", "ssh_pass", "gost": bool}} — GOST servers and
     every pool server (the pool has its own credentials)."""
     out = {}
+    pool_ips = {e.get("ip") for e in load_ip_pool()}
     for ip, s in load_gost_servers().items():
         if s.get("ssh_pass") or s.get("ssh_user"):
+            # a front for routers = in the Auto IP pool or forwarding was set up on it;
+            # anything else (a GOST relay, the RR server) is checked for GOST only
+            front = ip in pool_ips or bool(s.get("ovpn_rules") or s.get("pptp_backend"))
             out[ip] = {"label": s.get("label", ""), "ssh_user": s.get("ssh_user", "root"),
-                       "ssh_pass": s.get("ssh_pass", ""), "gost": bool(s.get("rules"))}
+                       "ssh_pass": s.get("ssh_pass", ""), "gost": bool(s.get("rules")), "front": front}
     for e in load_ip_pool():
         ip = e.get("ip")
         if ip and ip not in out and e.get("ssh_pass"):
             out[ip] = {"label": e.get("label", ""), "ssh_user": e.get("ssh_user", "root"),
-                       "ssh_pass": e.get("ssh_pass", ""), "gost": False}
+                       "ssh_pass": e.get("ssh_pass", ""), "gost": False, "front": True}
     return out
 
 
@@ -26041,10 +26045,17 @@ def fc_parse(out: str) -> dict:
     return r
 
 
-def fc_verdict(p: dict, gost: bool, expected: list = None) -> tuple:
+def fc_verdict(p: dict, gost: bool, expected: list = None, front: bool = True) -> tuple:
     """(ok, [problems], [info])"""
     expected = expected if expected is not None else fc_expected()
     probs, info = [], []
+    if not front:
+        info.append("не фронт — только GOST")
+        if gost and p["gost"] != "active":
+            probs.append(f"GOST {p['gost'] or 'не запущен'}")
+        elif gost:
+            info.append("GOST ✅")
+        return (not probs), probs, info
     for proto, port, to in expected:
         hit = [d for d in p["dnat"] if d[0] == proto and d[1] == port]
         if not hit:
@@ -26072,8 +26083,9 @@ def fc_check_one(ip: str, t: dict, expected: list = None) -> dict:
     p = fc_parse(out)
     if not (ok and p["ok"]):
         return {"ip": ip, "label": t.get("label", ""), "state": "down", "probs": ["нет SSH"], "info": []}
-    good, probs, info = fc_verdict(p, t.get("gost"), expected)
-    return {"ip": ip, "label": t.get("label", ""), "state": "ok" if good else "bad", "probs": probs, "info": info}
+    good, probs, info = fc_verdict(p, t.get("gost"), expected, t.get("front", True))
+    return {"ip": ip, "label": t.get("label", ""), "state": "ok" if good else "bad", "probs": probs,
+            "info": info, "front": t.get("front", True)}
 
 
 def fc_check_many(ips: list = None) -> list:
@@ -26100,6 +26112,7 @@ def front_forward_ok(ip: str) -> bool:
 
 def _fc_text(res: list, title: str) -> tuple:
     bad = [r for r in res if r["state"] == "bad"]
+    fixable = [r for r in bad if r.get("front", True)]
     down = [r for r in res if r["state"] == "down"]
     ok = [r for r in res if r["state"] == "ok"]
     L = [f"🔎 <b>{title}</b>", "",
@@ -26114,9 +26127,9 @@ def _fc_text(res: list, title: str) -> tuple:
     if len(text) > 3900:
         text = text[:3850].rsplit("\n", 1)[0] + "\n…"
     kb = []
-    if bad:
+    if fixable:
         for i, t in enumerate(load_fwd_templates()[:3]):
-            kb.append([InlineKeyboardButton(f"🛠 Починить ⚠️ ({len(bad)}) шаблоном «{t.get('name', i + 1)}»",
+            kb.append([InlineKeyboardButton(f"🛠 Починить ⚠️ ({len(fixable)}) шаблоном «{t.get('name', i + 1)}»",
                                             callback_data=f"fc_fix:{i}")])
     kb.append([InlineKeyboardButton("🔄 Проверить все ещё раз", callback_data="fc_all"),
                InlineKeyboardButton("☑️ Выбрать", callback_data="fc_pick")])
@@ -26129,7 +26142,7 @@ async def fc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ips: list =
     n = len(ips) if ips else len(fc_targets())
     await safe_edit_text(q, context, f"🔎 Проверяю {n} серверов (по 8 сразу)...", parse_mode="HTML")
     res = await asyncio.to_thread(fc_check_many, ips)
-    context.user_data["fc_bad"] = [r["ip"] for r in res if r["state"] == "bad"]
+    context.user_data["fc_bad"] = [r["ip"] for r in res if r["state"] == "bad" and r.get("front", True)]
     text, kb = _fc_text(res, "Проверка серверов" if ips else "Проверка всех серверов")
     await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=kb)
 
