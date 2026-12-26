@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.41"
+BOT_VERSION = "HYBRID OVPN+RR v2.42"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7640,6 +7640,7 @@ async def _reply_kb_gost(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📄 Показать конфиг", callback_data='gost_select_showconf')],
         [InlineKeyboardButton(f"📋 Шаблоны ({len(load_gost_templates())})", callback_data='gtpl_menu')],
         [InlineKeyboardButton("📡 Пинг серверов", callback_data='gost_ping_all')],
+        [InlineKeyboardButton("🔎 Проверить проброс", callback_data='fc_menu')],
         [InlineKeyboardButton("▶️ Старт", callback_data='gost_select_start'),
          InlineKeyboardButton("⏹ Стоп", callback_data='gost_select_stop'),
          InlineKeyboardButton("🔁 Рестарт", callback_data='gost_select_restart')],
@@ -10031,6 +10032,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await auto_ip_tag_set(update, context, int(parts[0]), parts[1])
 
     # --- GOST callbacks ---
+    elif data in ('fc_menu', 'fc_pick'):
+        await fc_pick(update, context)
+    elif data.startswith('fc_t:'):
+        await fc_pick(update, context, data[5:])
+    elif data == 'fc_all':
+        await fc_run(update, context)
+    elif data == 'fc_sel_run':
+        sel = context.user_data.get("fc_sel") or []
+        await (fc_run(update, context, sel) if sel else fc_pick(update, context))
+    elif data.startswith('fc_fix:'):
+        await fc_fix(update, context, int(data[7:]))
     elif data == 'gost_menu':
         _clear_awaits(context)
         await gost_menu(update, context)
@@ -16018,6 +16030,8 @@ async def _auto_ip_check_single(app, pool: list, current_ip: str, isp_label: str
             entry["ssh_user"], entry["ssh_pass"],
             AUTO_IP_TM_CHECK
         )
+        if alt_ok and not await asyncio.to_thread(front_forward_ok, entry["ip"]):
+            continue   # answers SSH but has no forwarding
         if alt_ok:
             return entry["ip"], switch_reason
     return None, switch_reason  # no replacement found but reason set
@@ -22101,6 +22115,8 @@ async def _shp_swap_group_move(gid: str, reason_note: str = "") -> str:
             continue
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok and not await asyncio.to_thread(front_forward_ok, e["ip"]):
+            continue   # answers SSH but has no forwarding — routers would go dark
         if ok and await swap_shape_verdict(e["ip"]) == "shaped":
             host_swap_bg(e["ip"], "shaping")   # give that spare a fresh address
             continue   # a spare that is shaped already — would burn at once
@@ -22157,6 +22173,8 @@ async def _shp_swap_isp_move(isp: str, shaped: str, reason_note: str = "") -> st
             continue
         ok = await asyncio.to_thread(ping_via_ssh, e["ip"], e.get("ssh_user", "root"),
                                      e.get("ssh_pass", ""), AUTO_IP_TM_CHECK)
+        if ok and not await asyncio.to_thread(front_forward_ok, e["ip"]):
+            continue
         if ok and await swap_shape_verdict(e["ip"]) == "shaped":
             host_swap_bg(e["ip"], "shaping")
             continue
@@ -23399,6 +23417,7 @@ async def gost_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📄 Показать конфиг", callback_data='gost_select_showconf')],
         [InlineKeyboardButton(f"📋 Шаблоны ({gtpl_count})", callback_data='gtpl_menu')],
         [InlineKeyboardButton("📡 Пинг серверов", callback_data='gost_ping_all')],
+        [InlineKeyboardButton("🔎 Проверить проброс", callback_data='fc_menu')],
         [InlineKeyboardButton("▶️ Старт", callback_data='gost_select_start'),
          InlineKeyboardButton("⏹ Стоп", callback_data='gost_select_stop'),
          InlineKeyboardButton("🔁 Рестарт", callback_data='gost_select_restart')],
@@ -25448,33 +25467,11 @@ async def fwd_tpl_use_pick_server(update: Update, context: ContextTypes.DEFAULT_
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def fwd_tpl_exec(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_idx: int, front_ip: str):
-    """Apply template to a server — same as pptp_fwd_apply but from template data."""
-    q = update.callback_query
-    await q.answer()
-    templates = load_fwd_templates()
-    if tpl_idx < 0 or tpl_idx >= len(templates):
-        await safe_edit_text(q, context, "❌ Шаблон не найден.",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("◀️ Назад", callback_data='fwd_tpl_menu')]]))
-        return
-    tpl = templates[tpl_idx]
-    servers = load_gost_servers()
-    srv = servers.get(front_ip)
-    if not srv:
-        await safe_edit_text(q, context, "❌ Сервер не найден.",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("◀️ Назад", callback_data='fwd_tpl_menu')]]))
-        return
-
+def fwd_tpl_cmd(tpl: dict) -> str:
+    """Shell that installs a forwarding template on a front (PPTP 1723+GRE
+    and the OpenVPN DNAT rules), idempotent, saved for reboot."""
     backend = tpl["pptp_backend"]
     ovpn_rules = tpl.get("ovpn_rules", [])
-
-    await safe_edit_text(q, context,
-        f"⏳ Применяю шаблон <b>{escape(tpl.get('name', ''))}</b> на <code>{front_ip}</code>...",
-        parse_mode="HTML")
-
-    # Build DNAT commands
     ovpn_flush = ""
     ovpn_add = ""
     for r in ovpn_rules:
@@ -25527,6 +25524,36 @@ async def fwd_tpl_exec(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_i
         "netfilter-persistent save 2>/dev/null || "
         "service iptables save 2>/dev/null"
     )
+    return install_cmd
+
+
+async def fwd_tpl_exec(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_idx: int, front_ip: str):
+    """Apply template to a server — same as pptp_fwd_apply but from template data."""
+    q = update.callback_query
+    await q.answer()
+    templates = load_fwd_templates()
+    if tpl_idx < 0 or tpl_idx >= len(templates):
+        await safe_edit_text(q, context, "❌ Шаблон не найден.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("◀️ Назад", callback_data='fwd_tpl_menu')]]))
+        return
+    tpl = templates[tpl_idx]
+    servers = load_gost_servers()
+    srv = servers.get(front_ip)
+    if not srv:
+        await safe_edit_text(q, context, "❌ Сервер не найден.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("◀️ Назад", callback_data='fwd_tpl_menu')]]))
+        return
+
+    backend = tpl["pptp_backend"]
+    ovpn_rules = tpl.get("ovpn_rules", [])
+
+    await safe_edit_text(q, context,
+        f"⏳ Применяю шаблон <b>{escape(tpl.get('name', ''))}</b> на <code>{front_ip}</code>...",
+        parse_mode="HTML")
+
+    install_cmd = fwd_tpl_cmd(tpl)
     ok, out = ssh_exec(front_ip, 22, srv["ssh_user"], srv["ssh_pass"], install_cmd)
     kb = [[InlineKeyboardButton("📋 Шаблоны", callback_data='fwd_tpl_menu'),
            InlineKeyboardButton("🔀 PPTP форвард", callback_data='pptp_fwd_menu')]]
@@ -25946,6 +25973,238 @@ async def pptp_fwd_status(update: Update, context: ContextTypes.DEFAULT_TYPE, ip
     await safe_edit_text(q, context, result, parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Назад", callback_data='pptp_fwd_menu')]]))
+
+
+# =====================================================================
+#  FRONT CHECK — is forwarding really in place on every server?
+# =====================================================================
+# A front without its DNAT rules still answers SSH and serves the port-80
+# speed stream, so the spare check passed it: dowlet09 sat two hours on
+# 3.226.154.237 with no forwarding. This checks what routers need: the
+# OpenVPN DNAT of the template, ip_forward, MASQUERADE (+ PPTP and GOST as
+# information) — on all servers or picked ones, and fixes by template.
+FC_CMD = ("echo ---DNAT--- ; iptables -t nat -S PREROUTING 2>/dev/null | grep -- '-j DNAT' ; "
+          "echo ---END--- ; echo \"FWD:$(sysctl -n net.ipv4.ip_forward 2>/dev/null)\" ; "
+          "echo \"MASQ:$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -c MASQUERADE)\" ; "
+          "echo \"GOST:$(systemctl is-active gost 2>/dev/null)\" ; echo FC_OK")
+FC_AUDIT_S = 6 * 3600
+_fc_last_bad: set = set()
+
+
+def fc_targets() -> dict:
+    """{ip: {"label", "ssh_user", "ssh_pass", "gost": bool}} — GOST servers and
+    every pool server (the pool has its own credentials)."""
+    out = {}
+    for ip, s in load_gost_servers().items():
+        if s.get("ssh_pass") or s.get("ssh_user"):
+            out[ip] = {"label": s.get("label", ""), "ssh_user": s.get("ssh_user", "root"),
+                       "ssh_pass": s.get("ssh_pass", ""), "gost": bool(s.get("rules"))}
+    for e in load_ip_pool():
+        ip = e.get("ip")
+        if ip and ip not in out and e.get("ssh_pass"):
+            out[ip] = {"label": e.get("label", ""), "ssh_user": e.get("ssh_user", "root"),
+                       "ssh_pass": e.get("ssh_pass", ""), "gost": False}
+    return out
+
+
+def fc_expected() -> list:
+    """OpenVPN rules routers need: those of the first template, else any
+    udp/443 DNAT. [(proto, port, "ip:port" or "")]"""
+    t = load_fwd_templates()
+    rules = (t[0].get("ovpn_rules") if t else None) or []
+    return [(r["proto"], str(r["port"]), f"{r['ip']}:{r['port']}") for r in rules] or [("udp", "443", "")]
+
+
+def fc_parse(out: str) -> dict:
+    r = {"ok": "FC_OK" in (out or ""), "dnat": [], "fwd": "", "masq": 0, "gost": ""}
+    sect = False
+    for line in (out or "").splitlines():
+        if line.startswith("---DNAT---"):
+            sect = True; continue
+        if line.startswith("---END---"):
+            sect = False; continue
+        if sect:
+            m_p = re.search(r"-p (\w+)", line)
+            m_d = re.search(r"--dport (\d+)", line)
+            m_t = re.search(r"--to-destination (\S+)", line)
+            r["dnat"].append((m_p.group(1) if m_p else "", m_d.group(1) if m_d else "",
+                              m_t.group(1) if m_t else ""))
+        elif line.startswith("FWD:"):
+            r["fwd"] = line[4:].strip()
+        elif line.startswith("MASQ:"):
+            try:
+                r["masq"] = int(line[5:].strip() or 0)
+            except ValueError:
+                pass
+        elif line.startswith("GOST:"):
+            r["gost"] = line[5:].strip()
+    return r
+
+
+def fc_verdict(p: dict, gost: bool, expected: list = None) -> tuple:
+    """(ok, [problems], [info])"""
+    expected = expected if expected is not None else fc_expected()
+    probs, info = [], []
+    for proto, port, to in expected:
+        hit = [d for d in p["dnat"] if d[0] == proto and d[1] == port]
+        if not hit:
+            probs.append(f"нет OpenVPN {proto.upper()}:{port}")
+        elif to and not any(d[2] == to for d in hit):
+            probs.append(f"{proto.upper()}:{port} ведёт на {hit[0][2]}, а не {to}")
+    if p["fwd"] != "1":
+        probs.append("ip_forward выключен")
+    if not p["masq"]:
+        probs.append("нет MASQUERADE")
+    info.append("PPTP ✅" if any(d[1] == "1723" for d in p["dnat"]) else "PPTP —")
+    if gost:
+        if p["gost"] == "active":
+            info.append("GOST ✅")
+        else:
+            probs.append(f"GOST {p['gost'] or 'не запущен'}")
+    return (not probs), probs, info
+
+
+def fc_check_one(ip: str, t: dict, expected: list = None) -> dict:
+    try:
+        ok, out = ssh_exec(ip, 22, t["ssh_user"], t["ssh_pass"], FC_CMD, 25)
+    except Exception as e:
+        ok, out = False, str(e)
+    p = fc_parse(out)
+    if not (ok and p["ok"]):
+        return {"ip": ip, "label": t.get("label", ""), "state": "down", "probs": ["нет SSH"], "info": []}
+    good, probs, info = fc_verdict(p, t.get("gost"), expected)
+    return {"ip": ip, "label": t.get("label", ""), "state": "ok" if good else "bad", "probs": probs, "info": info}
+
+
+def fc_check_many(ips: list = None) -> list:
+    from concurrent.futures import ThreadPoolExecutor
+    targets = fc_targets()
+    ips = [ip for ip in (ips or list(targets)) if ip in targets]
+    exp = fc_expected()
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        res = list(ex.map(lambda ip: fc_check_one(ip, targets[ip], exp), ips))
+    order = {"bad": 0, "down": 1, "ok": 2}
+    return sorted(res, key=lambda r: (order[r["state"]], r["ip"]))
+
+
+def front_forward_ok(ip: str) -> bool:
+    """Quick yes/no for one spare before it is handed out. Unknown server
+    (no credentials) or a failed check counts as OK — the ping check has
+    already decided it answers; this only catches a front without rules."""
+    t = fc_targets().get(ip)
+    if not t:
+        return True
+    r = fc_check_one(ip, t)
+    return r["state"] != "bad"
+
+
+def _fc_text(res: list, title: str) -> tuple:
+    bad = [r for r in res if r["state"] == "bad"]
+    down = [r for r in res if r["state"] == "down"]
+    ok = [r for r in res if r["state"] == "ok"]
+    L = [f"🔎 <b>{title}</b>", "",
+         f"✅ в порядке: <b>{len(ok)}</b> · ⚠️ проблемы: <b>{len(bad)}</b> · ⚫ нет SSH: {len(down)}", ""]
+    for r in bad:
+        L.append(f"⚠️ <code>{r['ip']}</code> {escape(r['label'])} — {escape('; '.join(r['probs']))}")
+    for r in down:
+        L.append(f"⚫ <code>{r['ip']}</code> {escape(r['label'])} — нет SSH")
+    for r in ok:
+        L.append(f"✅ <code>{r['ip']}</code> {escape(r['label'])} · {' · '.join(r['info'])}")
+    text = "\n".join(L)
+    if len(text) > 3900:
+        text = text[:3850].rsplit("\n", 1)[0] + "\n…"
+    kb = []
+    if bad:
+        for i, t in enumerate(load_fwd_templates()[:3]):
+            kb.append([InlineKeyboardButton(f"🛠 Починить ⚠️ ({len(bad)}) шаблоном «{t.get('name', i + 1)}»",
+                                            callback_data=f"fc_fix:{i}")])
+    kb.append([InlineKeyboardButton("🔄 Проверить все ещё раз", callback_data="fc_all"),
+               InlineKeyboardButton("☑️ Выбрать", callback_data="fc_pick")])
+    kb.append([InlineKeyboardButton("◀️ GOST", callback_data="gost_menu")])
+    return text, InlineKeyboardMarkup(kb)
+
+
+async def fc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ips: list = None):
+    q = update.callback_query
+    n = len(ips) if ips else len(fc_targets())
+    await safe_edit_text(q, context, f"🔎 Проверяю {n} серверов (по 8 сразу)...", parse_mode="HTML")
+    res = await asyncio.to_thread(fc_check_many, ips)
+    context.user_data["fc_bad"] = [r["ip"] for r in res if r["state"] == "bad"]
+    text, kb = _fc_text(res, "Проверка серверов" if ips else "Проверка всех серверов")
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=kb)
+
+
+async def fc_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, toggle: str = None):
+    sel = set(context.user_data.get("fc_sel", []))
+    if toggle:
+        sel ^= {toggle}
+        context.user_data["fc_sel"] = sorted(sel)
+    kb = []
+    for ip, t in sorted(fc_targets().items()):
+        kb.append([InlineKeyboardButton(f"{'☑️' if ip in sel else '⬜'} {ip} {t.get('label', '')}"[:60],
+                                        callback_data=f"fc_t:{ip}")])
+    kb.append([InlineKeyboardButton(f"🔎 Проверить выбранные ({len(sel)})", callback_data="fc_sel_run"),
+               InlineKeyboardButton("🔎 Все", callback_data="fc_all")])
+    kb.append([InlineKeyboardButton("◀️ GOST", callback_data="gost_menu")])
+    await safe_edit_text(update.callback_query, context, "☑️ Выбери серверы для проверки:",
+                         reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def fc_fix(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_idx: int):
+    q = update.callback_query
+    templates = load_fwd_templates()
+    ips = list(context.user_data.get("fc_bad", []))
+    if not (0 <= tpl_idx < len(templates)) or not ips:
+        await fc_run(update, context); return
+    tpl = templates[tpl_idx]
+    targets = fc_targets()
+    done, fail = [], []
+    for i, ip in enumerate(ips, 1):
+        t = targets.get(ip)
+        if not t:
+            fail.append(ip); continue
+        await safe_edit_text(q, context, f"🛠 {i}/{len(ips)} — <code>{ip}</code>...", parse_mode="HTML")
+        try:
+            ok, out = await asyncio.to_thread(ssh_exec, ip, 22, t["ssh_user"], t["ssh_pass"], fwd_tpl_cmd(tpl), 120)
+        except Exception as e:
+            ok, out = False, str(e)
+        if ok and "PPTP_FWD_OK" in out:
+            servers = load_gost_servers()
+            srv = servers.setdefault(ip, {"ssh_user": t["ssh_user"], "ssh_pass": t["ssh_pass"],
+                                          "label": t.get("label", "")})
+            srv["pptp_backend"] = tpl["pptp_backend"]
+            if tpl.get("ovpn_rules"):
+                srv["ovpn_rules"] = tpl["ovpn_rules"]
+                srv["ovpn_backend"] = tpl["ovpn_rules"][0]["ip"]
+            save_gost_servers(servers)
+            rr_append_history(f"FWD_TPL_APPLY: {tpl.get('name', '')} -> {ip} (массовая проверка)")
+            done.append(ip)
+        else:
+            fail.append(ip)
+    res = await asyncio.to_thread(fc_check_many, ips)
+    text, kb = _fc_text(res, f"После починки: ✅ {len(done)} · ❌ {len(fail)}")
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=kb)
+
+
+async def fc_audit_watch(app):
+    """Every 6 h: check all servers, tell the admin about new problems once."""
+    global _fc_last_bad
+    await asyncio.sleep(900)
+    while True:
+        try:
+            res = await asyncio.to_thread(fc_check_many)
+            bad = {r["ip"] for r in res if r["state"] == "bad"}
+            new = bad - _fc_last_bad
+            if new:
+                lines = [f"⚠️ <code>{r['ip']}</code> {escape(r['label'])} — {escape('; '.join(r['probs']))}"
+                         for r in res if r["ip"] in new]
+                await admin_notify(app.bot, ADMIN_ID,
+                    "🔎 <b>Серверы без проброса</b>\n" + "\n".join(lines) +
+                    "\n\nGOST Серверы → 🔎 Проверить все → 🛠 Починить.", parse_mode="HTML")
+            _fc_last_bad = bad
+        except Exception as e:
+            logger.warning("fc_audit_watch: %s", e)
+        await asyncio.sleep(FC_AUDIT_S)
 
 
 # =====================================================================
@@ -27054,6 +27313,7 @@ def main():
     loop.create_task(ipsrc_pending_watcher(app))
     loop.create_task(shaping_watch(app))
     loop.create_task(fw_watch(app))
+    loop.create_task(fc_audit_watch(app))
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
     loop.create_task(aeza_account_watch(app))
