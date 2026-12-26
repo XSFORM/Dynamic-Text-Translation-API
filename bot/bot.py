@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.45"
+BOT_VERSION = "HYBRID OVPN+RR v2.46"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8901,6 +8901,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('ssh_speed_size:'):
         context.user_data['speed_size_mb'] = int(data.split(':')[1])
         await ssh_speed_menu(update, context)
+    elif data.startswith('ssh_speed_mode:'):
+        context.user_data['speed_mode'] = 'line' if data.endswith(':line') else 'vpn'
+        await ssh_speed_menu(update, context)
     elif data.startswith('ssh_speed_method:'):
         context.user_data['speed_method'] = data.split(':')[1]
         await ssh_speed_menu(update, context)
@@ -11228,6 +11231,10 @@ SPEED_WARMUP = 3           # seconds of ramp-up thrown away before measuring
 # carries towards the customer. Rate is set a bit above the top tariff.
 SPEED_UDP_MBPS = 14
 SPEED_UDP_PORT = 9         # discard; the router drops it, tun0 still counts it
+# The speed limits (tc) let port 9 pass unlimited — shaping probes and the
+# dealers' test measure the line. Port 10 goes through the customer's class:
+# the admin's «🔐 Через VPN» test shows what the customer really gets.
+SPEED_UDP_PORT_LIM = 10
 SPEED_UDP_PAYLOAD = 1200   # stays under the tunnel MTU, no fragmentation
 
 
@@ -11235,7 +11242,7 @@ SPEED_UDP_DELAY = 2.5      # start the stream after the router's CPU sample
 
 
 def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25,
-               delay: float = SPEED_UDP_DELAY):
+               delay: float = SPEED_UDP_DELAY, port: int = SPEED_UDP_PORT):
     """Send a paced UDP stream to `ip` until `stop` is set (or max_s).
 
     Starts after `delay` seconds: the router samples its CPU in the first
@@ -11254,7 +11261,7 @@ def _udp_blast(ip: str, mbps: float, stop: "threading.Event", max_s: float = 25,
         while not stop.is_set() and time.monotonic() < t_end:
             for _ in range(batch):
                 try:
-                    sock.sendto(payload, (ip, SPEED_UDP_PORT))
+                    sock.sendto(payload, (ip, port))
                 except OSError:
                     pass
             nxt += interval
@@ -11409,6 +11416,12 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton(f"{'🔵' if method == 'http' else '⚪'} По файлу",
                               callback_data='ssh_speed_method:http')],
     ]
+    mode = context.user_data.get('speed_mode', 'vpn')
+    if method == 'timed':
+        kb.append([InlineKeyboardButton(f"{'🔵' if mode == 'vpn' else '⚪'} 🔐 Через VPN (с лимитом)",
+                                        callback_data='ssh_speed_mode:vpn'),
+                   InlineKeyboardButton(f"{'🔵' if mode == 'line' else '⚪'} 🌐 Линия (без лимита)",
+                                        callback_data='ssh_speed_mode:line')])
     if method == 'http':
         kb.append(
             [InlineKeyboardButton(f"📦 1 MB (быстро){size_mark(1)}", callback_data='ssh_speed_size:1'),
@@ -11438,7 +11451,9 @@ async def ssh_speed_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if method == 'timed':
         descr = (f"Метод: <b>по времени</b> — сервер льёт UDP-поток {SPEED_UDP_MBPS} Мбит/с, "
                  f"роутер считает дошедшее за {SPEED_SECONDS}с (как iperf)\n"
-                 f"🎯 Одинаково честно на слабом и быстром канале")
+                 + ("🔐 <b>Через VPN</b>: поток идёт через лимит клиента — сколько он реально получает"
+                    if mode == 'vpn' else
+                    "🌐 <b>Линия</b>: мимо лимита — сколько тянет сама линия клиента через туннель"))
     else:
         descr = (f"Метод: <b>по файлу</b> {size_mb} MB через тоннель\n"
                  f"{'⚡ Быстро, точность ±30%' if size_mb == 1 else '🎯 Точно, но дольше'}")
@@ -11501,7 +11516,8 @@ async def ssh_speed_multi_select(update: Update, context: ContextTypes.DEFAULT_T
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None) -> dict:
+async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None,
+                               port: int = SPEED_UDP_PORT) -> dict:
     """One timed speed measurement — the same method as «📶 Спидтест → по времени».
     OpenVPN routers: the backend pushes a UDP stream of SPEED_UDP_MBPS into the
     tunnel and the router counts what arrived over SPEED_SECONDS. PPTP / no
@@ -11517,7 +11533,8 @@ async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None
     stop = threading.Event()
     blaster = None
     if vpn_ip:
-        blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SPEED_UDP_MBPS, stop))
+        blaster = asyncio.create_task(asyncio.to_thread(_udp_blast, vpn_ip, SPEED_UDP_MBPS, stop,
+                                                        25, SPEED_UDP_DELAY, port))
     try:
         ok, out = await asyncio.wait_for(
             asyncio.to_thread(router_ssh_exec, cn, udp_cmd if vpn_ip else tcp_cmd,
@@ -11551,6 +11568,8 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
     heavy passes through Python — which is why this reads correctly while
     pushing bytes from the bot through paramiko does not.
     """
+    mode = context.user_data.get('speed_mode', 'vpn')
+    port = SPEED_UDP_PORT_LIM if mode == 'vpn' else SPEED_UDP_PORT
     if not _ensure_speedtest_big():
         text = "❌ Не удалось создать тестовый файл на бэкенде."
         if hasattr(q_or_msg, 'message'):
@@ -11589,7 +11608,7 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
                 parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
-        res = await router_speed_measure(cn, udp_cmd, cmd)
+        res = await router_speed_measure(cn, udp_cmd, cmd, port)
         if res["udp"]:
             used_udp.add(cn)
         if res["ok"]:
@@ -11603,7 +11622,8 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
                 done += 1
             break
     context.user_data.pop(cancel_key, None)
-    text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
+    text = (f"📶 <b>Спидтест завершён</b>: {done}/{total} · "
+            + ("🔐 через VPN, с лимитом — как у клиента" if mode == 'vpn' else "🌐 вся линия, без лимита") + "\n"
             + (f"UDP-поток {SPEED_UDP_MBPS} Мбит/с с сервера, замер {SPEED_SECONDS}с — "
                f"сколько дошло до роутера\n" if used_udp else "")
             + (f"PPTP / без туннеля: роутер качает сам, {SPEED_STREAMS} потоков\n"
