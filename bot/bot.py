@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.40"
+BOT_VERSION = "HYBRID OVPN+RR v2.41"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9721,6 +9721,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await lim_group_set(update, context, _p[1], _k)
         else:
             await lim_menu(update, context)
+    elif data == 'lim_diag_all':
+        await lim_diag_all_show(update, context)
     elif data == 'lim_diag':
         await lim_diag_start(update, context)
     elif data == 'lim_r':
@@ -20056,6 +20058,79 @@ def lim_diag(cn: str) -> str:
     return "\n".join(L)
 
 
+def _tc_class_stats(dev: str) -> dict:
+    """{classid: (sent_bytes, dropped, overlimits)} from `tc -s class show`."""
+    out = {}
+    try:
+        txt = subprocess.run(["tc", "-s", "class", "show", "dev", dev], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return out
+    cur = None
+    for line in txt.splitlines():
+        m = re.match(r"^class htb (\S+) ", line)
+        if m:
+            cur = m.group(1)
+            continue
+        m = re.search(r"Sent (\d+) bytes \d+ pkt \(dropped (\d+), overlimits (\d+)", line)
+        if m and cur:
+            out[cur] = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            cur = None
+    return out
+
+
+def lim_diag_all() -> str:
+    """One line per router with a limit: address, class counters."""
+    lim_apply()
+    d, groups = lim_load(), load_ip_groups()
+    ipp, live = _ipp_map(), _lim_live_ips()
+    eff = lim_effective()
+    order = sorted(eff)
+    dev = _lim_applied.get("dev") or ""
+    down, up = (_tc_class_stats(dev) if dev else {}), _tc_class_stats(LIMIT_IFB)
+    rows, n_ok, n_off, n_bad = [], 0, 0, 0
+    for cn in sorted(load_routers(), key=_natural_key):
+        kbit, src = lim_router_kbit(cn, d, groups)
+        if not kbit:
+            continue
+        ip = live.get(cn, "")
+        moved = " ⚠️ адрес в ipp другой" if ip and ipp.get(cn) and ipp[cn] != ip else ""
+        if not ip:
+            n_off += 1
+            rows.append(f"⚫ {escape(cn)} · {lim_fmt(kbit)} · не в сети")
+            continue
+        if ip not in eff:
+            n_bad += 1
+            rows.append(f"❌ {escape(cn)} · {lim_fmt(kbit)} · {ip} — лимит не применён{moved}")
+            continue
+        cls = f"1:{order.index(ip) + 10:x}"
+        sd, dd, od = down.get(cls, (0, 0, 0))
+        su, du, ou = up.get(cls, (0, 0, 0))
+        if cls not in down:
+            n_bad += 1
+            rows.append(f"❌ {escape(cn)} · {lim_fmt(kbit)} · {ip} — нет класса на {dev}{moved}")
+            continue
+        n_ok += 1
+        mark = "✂️" if od or ou else "✅"
+        rows.append(f"{mark} {escape(cn)} · {lim_fmt(kbit)} · ⬇️{sd / 1e6:.0f}МБ/{od} ⬆️{su / 1e6:.0f}МБ/{ou}{moved}")
+    head = [f"🔍 <b>Лимиты: все роутеры</b> · {dev or '?'}", "",
+            f"✅ работают: <b>{n_ok}</b> · ⚫ не в сети: {n_off} · ❌ не применён: <b>{n_bad}</b>", "",
+            "<i>⬇️ прошло МБ / сколько раз упёрлись в лимит · ⬆️ то же для отдачи · "
+            "✂️ лимит реально режет. Счётчики — с последней пересборки tc.</i>", ""]
+    return "\n".join(head + rows) if rows else "\n".join(head + ["Ни у кого нет лимита."])
+
+
+async def lim_diag_all_show(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await safe_edit_text(q, context, "🔍 Проверяю лимиты у всех...", parse_mode="HTML")
+    text = await asyncio.to_thread(lim_diag_all)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Ещё раз", callback_data="lim_diag_all"),
+                                InlineKeyboardButton("🐢 Лимиты", callback_data="lim_menu")]])
+    if len(text) > 4000:   # many routers: the head + as many lines as fit
+        text = text[:3900].rsplit("\n", 1)[0] + "\n…"
+    await safe_edit_text(q, context, text, parse_mode="HTML", reply_markup=kb)
+
+
 async def lim_diag_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _clear_awaits(context)
     context.user_data['await_lim_diag'] = True
@@ -20096,6 +20171,7 @@ async def lim_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
                                 callback_data=f"lim_g:{gid}")] for gid, g in sorted(groups.items())]
     kb.append([InlineKeyboardButton("✏️ Лимит роутеру", callback_data="lim_r"),
                InlineKeyboardButton("🔍 Проверить роутер", callback_data="lim_diag")])
+    kb.append([InlineKeyboardButton("🔍 Проверить всех", callback_data="lim_diag_all")])
     if d["groups"] or d["routers"]:
         kb.append([InlineKeyboardButton("🧹 Снять все лимиты", callback_data="lim_clear")])
     kb.append([InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")])
