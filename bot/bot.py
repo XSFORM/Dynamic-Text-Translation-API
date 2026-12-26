@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.38"
+BOT_VERSION = "HYBRID OVPN+RR v2.39"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8099,6 +8099,8 @@ async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_T
         await fw_edit_receive(update, context); return
     if context.user_data.get('await_fw_check'):
         await fw_check_receive(update, context); return
+    if context.user_data.get('await_lim_diag'):
+        await lim_diag_receive(update, context); return
     if context.user_data.get('await_lim'):
         await lim_router_receive(update, context); return
     if context.user_data.get('await_myip'):
@@ -9716,6 +9718,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await lim_group_set(update, context, _p[1], _k)
         else:
             await lim_menu(update, context)
+    elif data == 'lim_diag':
+        await lim_diag_start(update, context)
     elif data == 'lim_r':
         await lim_router_start(update, context)
     elif data == 'lim_clear':
@@ -19856,13 +19860,30 @@ def lim_router_kbit(cn: str, d: dict = None, groups: dict = None) -> tuple:
     return 0, ""
 
 
+def _lim_live_ips() -> dict:
+    """{cn: tunnel IP} of connected clients, from status.log. ipp.txt is only
+    the pool's memory: a client can sit on another address (pool moved, ccd,
+    a second session) and the filter on the ipp address would cap nobody."""
+    try:
+        _c, _o, tun = parse_openvpn_status()
+        return {cn: ip for cn, ip in tun.items() if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip or "")}
+    except Exception:
+        return {}
+
+
+def lim_router_ip(cn: str, live: dict = None, ipp: dict = None) -> str:
+    live = live if live is not None else _lim_live_ips()
+    ipp = ipp if ipp is not None else _ipp_map()
+    return live.get(cn) or ipp.get(cn, "")
+
+
 def lim_effective() -> dict:
     """{vpn_ip: (cn, kbit)} for every router with a limit."""
-    d, groups, ipp = lim_load(), load_ip_groups(), _ipp_map()
+    d, groups, ipp, live = lim_load(), load_ip_groups(), _ipp_map(), _lim_live_ips()
     out = {}
     for cn in load_routers():
         kbit, _src = lim_router_kbit(cn, d, groups)
-        ip = ipp.get(cn)
+        ip = lim_router_ip(cn, live, ipp)
         if kbit and ip:
             out[ip] = (cn, kbit)
     return out
@@ -19919,7 +19940,7 @@ def lim_apply(force: bool = False) -> dict:
     """Blocking. Bring tc in line with the limits; skip if already applied
     and still present. Returns the status dict."""
     eff = lim_effective()
-    dev = _lim_tun_dev(list(_ipp_map().values()))
+    dev = _lim_tun_dev(list(_ipp_map().values()) + [ip for ip in eff])
     sig = (dev, tuple(sorted((ip, k) for ip, (_c, k) in eff.items())))
     present = True
     if dev and eff:
@@ -19981,6 +20002,79 @@ def _lim_status_line() -> str:
     return s
 
 
+def lim_diag(cn: str) -> str:
+    """What really happens with one router's limit: its addresses, the tc
+    filter and the class counters (bytes / drops) on the server."""
+    d = lim_load()
+    kbit, src = lim_router_kbit(cn, d)
+    ipp, live = _ipp_map().get(cn, ""), _lim_live_ips().get(cn, "")
+    ip = live or ipp
+    eff = lim_effective()
+    dev = _lim_applied.get("dev") or _lim_tun_dev([ip] if ip else [])
+    L = [f"🔍 <b>{escape(cn)}</b> — лимит", "",
+         f"Лимит: <b>{lim_fmt(kbit)}</b>" + (f" ({src})" if src else ""),
+         f"IP в ipp.txt: <code>{escape(ipp or '—')}</code>",
+         f"IP сейчас (status.log): <code>{escape(live or 'не в сети')}</code>"
+         + (" ⚠️ отличается" if live and ipp and live != ipp else "")]
+    if not kbit:
+        L.append("ℹ️ Лимита нет — ограничивать нечего.")
+        return "\n".join(L)
+    if not ip:
+        L.append("⚠️ Нет адреса — лимит не на что повесить.")
+        return "\n".join(L)
+    if ip not in eff:
+        L.append("❌ Роутера нет среди ограниченных — лимит не применён.")
+        return "\n".join(L)
+    n = sorted(eff).index(ip) + 10
+    cls = f"1:{n:x}"
+    def run(args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True, timeout=10).stdout
+        except Exception as e:
+            return f"ERR {e}"
+    flt = run(["tc", "filter", "show", "dev", dev, "parent", "1:"]) if dev else ""
+    hexip = "".join(f"{int(x):02x}" for x in ip.split("."))
+    has_flt = hexip in flt
+    L.append(("✅" if has_flt else "❌") + f" Фильтр скачивания на {dev or '?'} для {ip} → класс {cls}")
+    for dv, title in ((dev, "⬇️ скачивание"), (LIMIT_IFB, "⬆️ отдача")):
+        if not dv:
+            continue
+        out = run(["tc", "-s", "class", "show", "dev", dv, "classid", cls])
+        m_rate = re.search(r"rate (\S+) ceil (\S+)", out)
+        m_sent = re.search(r"Sent (\d+) bytes (\d+) pkt \(dropped (\d+), overlimits (\d+)", out)
+        if not out.strip():
+            L.append(f"❌ {title}: класса {cls} нет на {dv}")
+            continue
+        sent = f"{int(m_sent.group(1)) / 1e6:.0f} МБ, сброшено {m_sent.group(3)}, сверх лимита {m_sent.group(4)}" \
+            if m_sent else "нет счётчиков"
+        L.append(f"{title}: потолок {m_rate.group(2) if m_rate else '?'} · прошло {sent}")
+    L += ["", "<i>«прошло» растёт, а «сверх лимита» > 0 — лимит режет. «прошло» не растёт, "
+          "а клиент качает — его трафик идёт мимо класса.</i>"]
+    return "\n".join(L)
+
+
+async def lim_diag_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_awaits(context)
+    context.user_data['await_lim_diag'] = True
+    await safe_edit_text(update.callback_query, context, "🔍 Имя роутера, например <code>Dowlet_09</code>:",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Отмена", callback_data="lim_menu")]]))
+
+
+async def lim_diag_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('await_lim_diag', None)
+    name = (update.message.text or "").strip()
+    cn = {c.lower(): c for c in load_routers()}.get(name.lower())
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔍 Ещё", callback_data="lim_diag"),
+                                InlineKeyboardButton("🐢 Лимиты", callback_data="lim_menu")]])
+    if not cn:
+        await update.message.reply_text(f"Роутера «{escape(name)}» нет.", parse_mode="HTML", reply_markup=kb)
+        return
+    await asyncio.to_thread(lim_apply)
+    text = await asyncio.to_thread(lim_diag, cn)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+
+
 async def lim_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
     await asyncio.to_thread(lim_apply)
     d, groups = lim_load(), load_ip_groups()
@@ -19997,7 +20091,8 @@ async def lim_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     lines += ["", "<i>Замер шейпинга и спидтест идут мимо лимита — они меряют линию.</i>"]
     kb = [[InlineKeyboardButton(f"👥 {g.get('name', gid)} · {lim_fmt(d['groups'].get(gid))}",
                                 callback_data=f"lim_g:{gid}")] for gid, g in sorted(groups.items())]
-    kb.append([InlineKeyboardButton("✏️ Лимит роутеру", callback_data="lim_r")])
+    kb.append([InlineKeyboardButton("✏️ Лимит роутеру", callback_data="lim_r"),
+               InlineKeyboardButton("🔍 Проверить роутер", callback_data="lim_diag")])
     if d["groups"] or d["routers"]:
         kb.append([InlineKeyboardButton("🧹 Снять все лимиты", callback_data="lim_clear")])
     kb.append([InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")])
