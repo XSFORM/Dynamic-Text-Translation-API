@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.46"
+BOT_VERSION = "HYBRID OVPN+RR v2.47"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -5615,8 +5615,26 @@ async def canary_set_ids_receive(update: Update, context: ContextTypes.DEFAULT_T
     vd = read_version_file()
     old = vd["canary_ids"] or "—"
     # User enters CN names — write BOTH CN and anon_id so the script
-    # matches old routers (CN-based) and re-deployed ones (hex-based)
-    cn_names = text.split()
+    # matches old routers (CN-based) and re-deployed ones (hex-based).
+    # Names are matched without case against the router list: "POP" once
+    # minted an ID for a router that does not exist, and pop stayed general.
+    by_lc = {cn.lower(): cn for cn in load_routers()}
+    cn_names, unknown = [], []
+    for tok in text.replace(",", " ").split():
+        cn = by_lc.get(tok.lower())
+        if cn and cn not in cn_names:
+            cn_names.append(cn)
+        elif not cn:
+            unknown.append(tok)
+    if unknown:
+        kb = [[InlineKeyboardButton("🐤 Канарейка", callback_data='canary_menu')]]
+        await update.message.reply_text(
+            f"❌ Нет таких роутеров: <code>{escape(', '.join(unknown))}</code>\n"
+            f"Канарейки не изменены (сейчас: <code>{escape(old)}</code>). Проверь имена и задай заново.",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+    if not cn_names:
+        return
     ids_for_file = []
     for cn in cn_names:
         ids_for_file.append(cn)          # CN name (for old routers)
