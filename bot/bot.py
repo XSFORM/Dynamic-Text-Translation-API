@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.39"
+BOT_VERSION = "HYBRID OVPN+RR v2.40"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -751,7 +751,12 @@ def get_router_ip(cn: str) -> Optional[str]:
     if r.get("vpn_type") == "pptp":
         clients = load_pptp_clients()
         return clients.get(cn)
-    # Default: OpenVPN — read from ipp.txt
+    # OpenVPN: the address the client has NOW (status.log) first. ipp.txt is
+    # only the pool's memory and goes stale — Dowlet_09 was 10.9.0.25 while
+    # ipp.txt said 10.9.0.60, so its speed limit (and SSH) hit nobody.
+    _, _, tunnel_ips = parse_openvpn_status()
+    if tunnel_ips.get(cn):
+        return tunnel_ips[cn]
     try:
         with open(IPP_FILE, "r") as f:
             for line in f:
@@ -760,9 +765,7 @@ def get_router_ip(cn: str) -> Optional[str]:
                     return parts[1]
     except FileNotFoundError:
         pass
-    # Fallback: check status.log tunnel IPs (for clients not yet in ipp.txt)
-    _, _, tunnel_ips = parse_openvpn_status()
-    return tunnel_ips.get(cn)
+    return None
 
 def get_online_clients() -> set:
     """Get set of currently connected client CNs from status.log + PPTP routers."""
