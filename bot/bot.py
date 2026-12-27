@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.51"
+BOT_VERSION = "HYBRID OVPN+RR v2.52"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -11714,6 +11714,40 @@ def _speed_done_kb(context, targets: list, rest: list = None):
     ])
 
 
+def _speed_chunks(text: str, limit: int = 3900) -> list:
+    """Split a result into Telegram-sized messages on group boundaries
+    (blank line before a <b>title</b>). Cutting at a fixed length broke
+    the HTML: «can't find end tag … pre» with 54 routers."""
+    parts = re.split(r"\n\n(?=<b>)", text)
+    out, cur = [], ""
+    for part in parts:
+        if len(part) > limit:                     # one huge block: cut whole lines, close tags
+            cut = part[:limit].rsplit("\n", 1)[0]
+            if cut.count("<pre>") > cut.count("</pre>"):
+                cut += "</pre>"
+            part = cut + "\n…"
+        if cur and len(cur) + 2 + len(part) > limit:
+            out.append(cur)
+            cur = part
+        else:
+            cur = f"{cur}\n\n{part}" if cur else part
+    if cur:
+        out.append(cur)
+    return out or [text[:limit]]
+
+
+async def _speed_send_result(msg, text: str, kb):
+    """First chunk replaces the progress message, the rest follow; the
+    buttons go under the last one."""
+    chunks = _speed_chunks(text)
+    for i, ch in enumerate(chunks):
+        last = i == len(chunks) - 1
+        if i == 0:
+            await msg.edit_text(ch, parse_mode="HTML", reply_markup=kb if last else None)
+        else:
+            await msg.reply_text(ch, parse_mode="HTML", reply_markup=kb if last else None)
+
+
 def _speed_live_text(cn, done: int, total: int, rows: list, isp_of: dict) -> str:
     """Progress screen: who is being measured now plus everything already
     measured, so a stuck router doesn't hide the finished ones."""
@@ -11817,10 +11851,8 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             + (f"PPTP / без туннеля: роутер качает сам, {SPEED_STREAMS} потоков\n"
                if len(used_udp) < len(rows) - sum(1 for r in rows if r[1] is None) else "")
             + _speed_tables(rows, isp_of))
-    if len(text) > 4000:
-        text = text[:3990] + "\n..."
     rest = [r[0] for r in rows if r[1] is None]
-    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets, rest))
+    await _speed_send_result(msg, text, _speed_done_kb(context, targets, rest))
 
 
 SPEED_BUSY_CPU = 70   # % — above this the result is "leftovers", not the line
@@ -11975,9 +12007,7 @@ async def _do_speedtest_stream(q_or_msg, context, targets: list):
                    f"\nМедленнее всех: <b>{escape(worst_cn)}</b> — {_speed2_human(worst_mbps)}")
     text = (f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
             f"SSH-поток, {SPEED2_SECONDS}с на роутер, замер на приём\n\n{report}{summary}")
-    if len(text) > 4000:
-        text = text[:3990] + "\n..."
-    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
+    await _speed_send_result(msg, text, _speed_done_kb(context, targets))
 
 
 def _speed2_human(mbps: float) -> str:
@@ -12127,10 +12157,10 @@ async def _do_speedtest(q_or_msg, context, targets: list):
 
     context.user_data.pop(cancel_key, None)
     report = "\n".join(results)
-    await msg.edit_text(
+    await _speed_send_result(msg,
         f"📶 <b>Спидтест завершён</b>: {done}/{total}\n"
         f"Файл: {size_mb}MB через VPN ({backend_vpn_ip})\n\n{report}",
-        parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
+        _speed_done_kb(context, targets))
 
 
 # =====================================================================
