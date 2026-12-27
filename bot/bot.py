@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.52"
+BOT_VERSION = "HYBRID OVPN+RR v2.53"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9822,6 +9822,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_apply_now(update, context)
     elif data.startswith('ipc_run:'):
         asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
+    elif data == 'shp_limdrop':
+        st = _shp_load(); st["lim_drop"] = not st.get("lim_drop", True); _shp_save(st)
+        await shp_menu(update, context)
     elif data == 'shp_dnscap':
         st = _shp_load(); st["dns_capture"] = not st.get("dns_capture", True); _shp_save(st)
         await shp_menu(update, context)
@@ -22608,6 +22611,31 @@ SHP_DNS_DIR = "/root/monitor_bot/shaping_dns"
 SHP_DNS_KEEP = 150
 
 
+SHP_DROP_KBIT = 1500   # after a real shaping a faster limit falls back to this
+
+
+def lim_drop_after_shaping(gid: str, members: list, to_kbit: int = SHP_DROP_KBIT) -> list:
+    """A group that got shaped with a limit above `to_kbit` is put back to
+    `to_kbit` so it doesn't burn IP after IP overnight. Only explicit limits
+    are lowered: «без лимита» and a router's own «0» stay as the admin set
+    them. Returns [(who, old_kbit)] of what was lowered."""
+    d = lim_load()
+    changed = []
+    g_old = int(d["groups"].get(gid) or 0) if gid else 0
+    if g_old > to_kbit:
+        d["groups"][gid] = to_kbit
+        changed.append(("группа", g_old))
+    for cn in members:
+        if cn in d["routers"]:
+            r_old = int(d["routers"][cn] or 0)
+            if r_old > to_kbit:
+                d["routers"][cn] = to_kbit
+                changed.append((cn, r_old))
+    if changed:
+        lim_save(d)
+    return changed
+
+
 async def shp_dns_capture(app, title: str, ip: str, members: list):
     """5 min after a shaping: read the DNS log of every router of the group
     and keep it — who was doing what when the IP got shaped. Sent as a file
@@ -22742,6 +22770,15 @@ async def _shp_pass(app, st: dict, only=None):
         elif isp_key in ISP_LIST and auto:
             new_ip = await _shp_swap_isp(isp_key, "(шейпинг)")
             action = f"автозамена → {new_ip}" if new_ip else "автозамена: нет свободного IP"
+        dropped = []
+        if gid and live.get("lim_drop", True):
+            try:
+                dropped = lim_drop_after_shaping(gid, list(members))
+                if dropped:
+                    await asyncio.to_thread(lim_apply, True)
+                    action += " · лимит → " + lim_fmt(SHP_DROP_KBIT)
+            except Exception as e:
+                logger.warning("lim drop %s: %s", gid, e)
         _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
                       "traffic_gb": round(traffic, 2), "routers": len(members),
                       "probes": probes, "action": action})
@@ -22759,6 +22796,9 @@ async def _shp_pass(app, st: dict, only=None):
                 f" ниже {thr} Мбит/с при свободном процессоре.\n"
                 f"IP в работе: {_fmt_age(age)} · трафик за сегодня: {traffic:.1f} ГБ · "
                 f"роутеров: {len(members)}")
+        if dropped:
+            text += ("\n🐢 Лимит понижен до " + lim_fmt(SHP_DROP_KBIT) + ": "
+                     + ", ".join(f"{escape(w)} было {lim_fmt(k)}" for w, k in dropped))
         kb = []
         if new_ip:
             who = "Группа переведена" if gid else "Провайдер переведён"
@@ -22836,6 +22876,8 @@ async def shp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("☑️ Что наблюдать", callback_data="shp_pick")],
         [InlineKeyboardButton(f"👁 DNS-лог после шейпинга: {'вкл' if st.get('dns_capture', True) else 'выкл'}",
                               callback_data="shp_dnscap")],
+        [InlineKeyboardButton(f"🐢 Понижать лимит до 1.5 после шейпинга: {'вкл' if st.get('lim_drop', True) else 'выкл'}",
+                              callback_data="shp_limdrop")],
         [InlineKeyboardButton("🔬 Проверить IP на шейпинг", callback_data="ipc_menu")],
         [InlineKeyboardButton("📜 Журнал срабатываний", callback_data="shp_log")],
         [InlineKeyboardButton("◀️ Группы IP", callback_data="ipg_menu")],
