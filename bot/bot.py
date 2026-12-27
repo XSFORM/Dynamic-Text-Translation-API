@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.50"
+BOT_VERSION = "HYBRID OVPN+RR v2.51"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -8943,7 +8943,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ssh_speed_multi_go':
         targets = context.user_data.pop('speed_selected', [])
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context, "⚠️ Ни один роутер не выбран.",
                 reply_markup=InlineKeyboardMarkup(
@@ -8963,17 +8963,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ssh_speed_gmulti_go':
         targets = speed_groups_targets(context.user_data.get('speed_gsel', []))
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context,
                 "⚠️ Не выбрано ни одной группы с роутерами в сети.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_speed_gmulti')]]))
+    elif data == 'ssh_speed_rest':
+        online = get_online_clients()
+        targets = [cn for cn in context.user_data.get('speed_rest', []) if cn in online]
+        if targets:
+            await _speed_start(update.callback_query, context, targets)
+        else:
+            await safe_edit_text(update.callback_query, context,
+                "⚠️ Оставшиеся роутеры сейчас не в сети.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')]]))
     elif data == 'ssh_speed_again':
         online = get_online_clients()
         targets = [cn for cn in context.user_data.get('speed_last', []) if cn in online]
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context,
                 "⚠️ Роутеры прошлого замера сейчас не в сети.",
@@ -8981,14 +8991,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     [[InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')]]))
     elif data.startswith('ssh_speed_run:'):
         cn = data[len('ssh_speed_run:'):]
-        await _do_speedtest(update.callback_query, context, [cn])
+        await _speed_start(update.callback_query, context, [cn])
     elif data.startswith('ssh_speed_grp:'):
         gid = data[len('ssh_speed_grp:'):]
         online = get_online_clients()
         g = load_ip_groups().get(gid, {})
         targets = [cn for cn in sorted(g.get("routers", []), key=_natural_key) if cn in online]
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context, "В группе нет онлайн роутеров.",
                 reply_markup=InlineKeyboardMarkup(
@@ -9001,7 +9011,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         targets = [cn for cn in sorted(routers.keys(), key=_natural_key)
                    if cn in online and routers[cn].get("isp") == isp and not ip_group_of(cn, ipg)]
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context,
                 f"Нет онлайн роутеров с тегом {ISP_NAMES.get(isp, isp)}.",
@@ -9012,7 +9022,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         online = get_online_clients()
         targets = [cn for cn in sorted(routers.keys(), key=_natural_key) if cn in online]
         if targets:
-            await _do_speedtest(update.callback_query, context, targets)
+            await _speed_start(update.callback_query, context, targets)
         else:
             await safe_edit_text(update.callback_query, context, "Нет онлайн роутеров.",
                 reply_markup=InlineKeyboardMarkup(
@@ -11640,10 +11650,15 @@ async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None
     finally:
         stop.set()
         if blaster:
+            # Never wait on the sender for long: if the thread pool was busy
+            # and it never started, a bare `await blaster` hung the whole
+            # mass test on its last router.
             try:
-                await blaster
-            except Exception:
-                pass
+                done, _ = await asyncio.wait({blaster}, timeout=SPEED_UDP_DELAY + 5)
+                if not done:
+                    blaster.cancel()
+            except BaseException:
+                blaster.cancel()
     if ok:
         mbps, _txt = _parse_speed(out)
         return {"ok": True, "mbps": mbps, "cpu": _parse_cpu_busy(out), "reason": "", "udp": bool(vpn_ip)}
@@ -11654,17 +11669,65 @@ async def router_speed_measure(cn: str, udp_cmd: str = None, tcp_cmd: str = None
     return {"ok": False, "mbps": None, "cpu": None, "reason": reason, "udp": bool(vpn_ip)}
 
 
-def _speed_done_kb(context, targets: list):
+SPEED_ROUTER_HARD_S = SPEED_WARMUP + SPEED_SECONDS + 45   # one router can never hold the run longer
+
+
+async def _speed_start(q, context, targets: list):
+    """Start a speed test in the background so the bot keeps reading
+    buttons: «⏹ Отмена» used to wait in the queue until the test ended."""
+    if context.user_data.get('speed_running'):
+        await safe_edit_text(q, context,
+            "⏳ Спидтест уже идёт — дождись его или нажми «⏹ Отмена» под ним.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')]]))
+        return
+    context.user_data['speed_running'] = True
+
+    async def _run():
+        try:
+            await _do_speedtest(q, context, targets)
+        except Exception as e:
+            logger.exception("speedtest failed")
+            try:
+                await q.message.reply_text(f"❌ Спидтест упал: {escape(str(e)[:150])}",
+                    parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
+            except Exception:
+                pass
+        finally:
+            context.user_data['speed_running'] = False
+    context.application.create_task(_run())
+
+
+def _speed_done_kb(context, targets: list, rest: list = None):
     """Buttons under a finished speed test: pick other routers right away
     instead of walking SSH → Спидтест → Один роутер again."""
     context.user_data['speed_last'] = list(targets)
-    return InlineKeyboardMarkup([
+    context.user_data['speed_rest'] = list(rest or [])
+    top = ([[InlineKeyboardButton(f"▶️ Дозамерить без результата ({len(rest)})",
+                                  callback_data='ssh_speed_rest')]] if rest else [])
+    return InlineKeyboardMarkup(top + [
         [InlineKeyboardButton("🖥 Другой роутер", callback_data='ssh_speed_one'),
          InlineKeyboardButton("☑️ Несколько", callback_data='ssh_speed_multi'),
          InlineKeyboardButton("👥 Группы", callback_data='ssh_speed_gmulti')],
         [InlineKeyboardButton("🔁 Повторить", callback_data='ssh_speed_again'),
          InlineKeyboardButton("📶 Меню спидтеста", callback_data='ssh_speed_menu')],
     ])
+
+
+def _speed_live_text(cn, done: int, total: int, rows: list, isp_of: dict) -> str:
+    """Progress screen: who is being measured now plus everything already
+    measured, so a stuck router doesn't hide the finished ones."""
+    head = (f"📶 <b>Спидтест</b>: {done}/{total} готово\n"
+            f"⏳ Сейчас: <b>{escape(cn)}</b> — ~{SPEED_WARMUP + SPEED_SECONDS + 1}с\n")
+    if not rows:
+        return head
+    shown = list(rows)
+    tbl = _speed_tables(shown, isp_of)
+    while len(head) + len(tbl) > 3800 and len(shown) > 1:
+        shown = shown[1:]                      # cut whole rows, never the HTML
+        tbl = _speed_tables(shown, isp_of)
+    hidden = len(rows) - len(shown)
+    return head + (f"… выше ещё {hidden}, всё будет в итоге\n" if hidden else "") + tbl
 
 
 async def _do_speedtest_timed(q_or_msg, context, targets: list):
@@ -11709,12 +11772,31 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             done += 1
             continue
         try:
-            await msg.edit_text(
-                f"📶 <b>{cn}</b> — замер ~{SPEED_WARMUP + SPEED_SECONDS + 1}с...\n({done}/{total} готово)",
-                parse_mode="HTML", reply_markup=cancel_kb)
+            await msg.edit_text(_speed_live_text(cn, done, total, rows, isp_of),
+                                parse_mode="HTML", reply_markup=cancel_kb)
         except Exception:
             pass
-        res = await router_speed_measure(cn, udp_cmd, cmd, port)
+        # The measurement runs as its own task: «⏹ Отмена» stops it within a
+        # second, and a router that hangs is dropped after SPEED_ROUTER_HARD_S.
+        task = asyncio.create_task(router_speed_measure(cn, udp_cmd, cmd, port))
+        t0 = time.monotonic()
+        res = None
+        while True:
+            fin, _ = await asyncio.wait({task}, timeout=1)
+            if fin:
+                try:
+                    res = task.result()
+                except Exception as e:
+                    res = {"ok": False, "reason": str(e)[:40] or "ошибка", "udp": False}
+                break
+            if context.user_data.get(cancel_key):
+                task.cancel()
+                res = {"ok": False, "reason": "отменено", "udp": False}
+                break
+            if time.monotonic() - t0 > SPEED_ROUTER_HARD_S:
+                task.cancel()
+                res = {"ok": False, "reason": "завис", "udp": False}
+                break
         if res["udp"]:
             used_udp.add(cn)
         if res["ok"]:
@@ -11737,7 +11819,8 @@ async def _do_speedtest_timed(q_or_msg, context, targets: list):
             + _speed_tables(rows, isp_of))
     if len(text) > 4000:
         text = text[:3990] + "\n..."
-    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets))
+    rest = [r[0] for r in rows if r[1] is None]
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=_speed_done_kb(context, targets, rest))
 
 
 SPEED_BUSY_CPU = 70   # % — above this the result is "leftovers", not the line
