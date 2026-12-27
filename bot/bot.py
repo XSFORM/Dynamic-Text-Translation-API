@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.53"
+BOT_VERSION = "HYBRID OVPN+RR v2.55"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -20085,7 +20085,7 @@ async def myip_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # the cap, so they still measure the line, not our limit.
 # Limits: per group (all its routers) and per router (overrides the group).
 LIMIT_FILE = "/root/monitor_bot/speed_limits.json"
-LIMIT_CHOICES = (0, 1000, 1500, 2000, 3000, 5000)     # kbit/s; 0 = no limit
+LIMIT_CHOICES = (0, 1000, 1500, 2000, 3000, 4000, 5000)     # kbit/s; 0 = no limit
 LIMIT_IFB = "ifb_rr"
 LIMIT_CHECK_S = 60
 _lim_applied = {"sig": None, "dev": "", "n": 0, "up": None, "err": ""}
