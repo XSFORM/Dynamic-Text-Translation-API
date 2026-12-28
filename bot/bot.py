@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.59"
+BOT_VERSION = "HYBRID OVPN+RR v2.60"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -1514,11 +1514,11 @@ async def rtunnel_deploy_key_handler(update: Update, context: ContextTypes.DEFAU
         "echo DEPLOY_KEY_OK"
     )
 
-    ok, out = ssh_exec(ip, ssh_port, ssh_user, password, deploy_cmd, cmd_timeout=15)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, ssh_port, ssh_user, password, deploy_cmd, cmd_timeout=15))
     if not ok:
         # Try port 22 if different
         if ssh_port != 22:
-            ok, out = ssh_exec(ip, 22, ssh_user, password, deploy_cmd, cmd_timeout=15)
+            ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, ssh_user, password, deploy_cmd, cmd_timeout=15))
 
     if ok and "DEPLOY_KEY_OK" in out:
         await update.message.reply_text(
@@ -1612,10 +1612,10 @@ async def rtunnel_setup_handler(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     # Connect on port 22 for initial setup (sshd may not yet have tunnel port)
-    ok, out = ssh_exec(ip, 22, ssh_user, password, setup_cmd, cmd_timeout=30)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, ssh_user, password, setup_cmd, cmd_timeout=30))
     # If port 22 fails and tunnel port differs, try tunnel port
     if not ok and ssh_port != 22:
-        ok, out = ssh_exec(ip, ssh_port, ssh_user, password, setup_cmd, cmd_timeout=30)
+        ok, out = (await asyncio.to_thread(ssh_exec, ip, ssh_port, ssh_user, password, setup_cmd, cmd_timeout=30))
 
     if ok and "TUNNEL_SERVER_SETUP_OK" in out:
         await update.message.reply_text(
@@ -4798,7 +4798,7 @@ async def check_router_ports(update: Update, context: ContextTypes.DEFAULT_TYPE)
             results.append((cn, False, None, True))
             done += 1
             continue
-        ok, out = router_ssh_exec(cn, 'nvram get vpnc_ov_port')
+        ok, out = (await asyncio.to_thread(router_ssh_exec, cn, 'nvram get vpnc_ov_port'))
         port_val = out.strip() if ok else None
         results.append((cn, ok, port_val, False))
         done += 1
@@ -6011,7 +6011,7 @@ async def pptp_srv_setup_receive(update: Update, context: ContextTypes.DEFAULT_T
         return
     save_pptp_server(srv)
     # Test connection
-    ok, out = pptp_ssh_exec("echo ok")
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, "echo ok"))
     status = "✅ Подключение успешно" if ok else f"❌ Ошибка: {out}"
     kb = [[InlineKeyboardButton("⚙️ Сервер PPTP", callback_data='pptp_server')]]
     await update.message.reply_text(
@@ -6193,11 +6193,11 @@ async def pptp_install_run(update: Update, context: ContextTypes.DEFAULT_TYPE):
     script = _build_pptp_install_script(vpn_pass)
 
     # Upload and run the script
-    ok, out = pptp_ssh_exec(
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, 
         f"cat > /tmp/pptp_install.sh << 'INSTEOF'\n{script}INSTEOF\n"
         f"chmod +x /tmp/pptp_install.sh && bash /tmp/pptp_install.sh 2>&1; "
         f"rm -f /tmp/pptp_install.sh"
-    )
+    ))
 
     if ok and "PPTP INSTALL OK" in (out or ""):
         # Auto-sync clients if any exist
@@ -6211,7 +6211,7 @@ async def pptp_install_run(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f'echo "# Secrets for authentication using CHAP" > /etc/ppp/chap-secrets && '
                 f'printf "{content}\\n" >> /etc/ppp/chap-secrets'
             )
-            s_ok, _ = pptp_ssh_exec(cmd)
+            s_ok, _ = (await asyncio.to_thread(pptp_ssh_exec, cmd))
             if s_ok:
                 sync_msg = f"\n🔄 Синхронизировано {len(clients)} клиентов."
             else:
@@ -6321,7 +6321,7 @@ async def pptp_cl_add_one(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
     cmd = (f'grep -q "^{cn} " /etc/ppp/chap-secrets && '
            f'sed -i "s/^{cn} .*/{cn} pptpd {vpn_pass} {ip}/" /etc/ppp/chap-secrets || '
            f'echo "{cn} pptpd {vpn_pass} {ip}" >> /etc/ppp/chap-secrets')
-    ok, out = pptp_ssh_exec(cmd)
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, cmd))
     if not ok:
         await safe_edit_text(q, context, f"❌ Ошибка SSH: {out}",
             reply_markup=InlineKeyboardMarkup(
@@ -6363,7 +6363,7 @@ async def pptp_cl_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Bulk add to chap-secrets
     lines_str = "\\n".join(added)
     cmd = f'printf "{lines_str}\\n" >> /etc/ppp/chap-secrets'
-    ok, out = pptp_ssh_exec(cmd)
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, cmd))
     if not ok:
         await safe_edit_text(q, context, f"❌ Ошибка SSH: {out}")
         return
@@ -6398,7 +6398,7 @@ async def pptp_cl_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f'echo "# Secrets for authentication using CHAP" > /etc/ppp/chap-secrets && '
         f'printf "{content}\\n" >> /etc/ppp/chap-secrets'
     )
-    ok, out = pptp_ssh_exec(cmd)
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, cmd))
     if not ok:
         await safe_edit_text(q, context, f"❌ Ошибка SSH: {out}",
             reply_markup=InlineKeyboardMarkup(
@@ -6436,7 +6436,7 @@ async def pptp_cl_remove(update: Update, context: ContextTypes.DEFAULT_TYPE, cn:
         return
     # Remove from chap-secrets
     cmd = f'sed -i "/^{cn} /d" /etc/ppp/chap-secrets'
-    ok, out = pptp_ssh_exec(cmd)
+    ok, out = (await asyncio.to_thread(pptp_ssh_exec, cmd))
     save_pptp_clients(clients)
     rr_append_history(f"PPTP_CLIENT_DEL: {cn} ({ip})")
     status = "✅" if ok else f"⚠️ chap-secrets: {out}"
@@ -6609,7 +6609,7 @@ async def _tmb_deploy_to_router(cn: str) -> tuple:
         f"sh /etc/storage/vpnc_script.sh 2>/dev/null; "
         f"echo VPNC_DEPLOY_OK"
     )
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok and "VPNC_DEPLOY_OK" in (out or ""):
         return True, "✅"
     return False, out or "no output"
@@ -6782,7 +6782,7 @@ async def vpn_switch_exec(update: Update, context: ContextTypes.DEFAULT_TYPE,
                    f'chmod +x /etc/openvpn/client/ovpnc.script ; '
                    f'sleep 1 ; /sbin/restart_vpn_client')
 
-        ok, out = router_ssh_exec(c, cmd)
+        ok, out = (await asyncio.to_thread(router_ssh_exec, c, cmd))
         # Update vpn_type in routers.json
         if target_type == "pptp":
             routers[c]["vpn_type"] = "pptp"
@@ -6964,7 +6964,7 @@ async def emg_apply_one(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: 
         f'nvram commit 2>/dev/null ; '
         f'sleep 1 && /sbin/restart_vpn_client && echo EMG_OK'
     )
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     # Update vpn_type
     routers[cn].pop("vpn_type", None)  # back to openvpn
     save_routers(routers)
@@ -12943,7 +12943,7 @@ async def ssh_ver_one(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: st
     if not r:
         await safe_edit_text(q, context, f"❌ {cn} не найден.")
         return
-    ok, out = router_ssh_exec(cn, '/etc/storage/update_script.sh --version 2>&1 | head -5')
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, '/etc/storage/update_script.sh --version 2>&1 | head -5'))
     kb = [[InlineKeyboardButton("📋 Ещё", callback_data='ssh_ver_select')],
           [InlineKeyboardButton("◀ Назад", callback_data='ssh_check_ver')]]
     icon = "✅" if ok else "❌"
@@ -12963,7 +12963,7 @@ async def ssh_ver_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text=f"📋 Проверяю версию на {len(routers)} роутерах...")
     results = []
     for cn in sorted(routers.keys(), key=_natural_key):
-        ok, out = router_ssh_exec(cn, '/etc/storage/update_script.sh --version 2>&1 | head -1')
+        ok, out = (await asyncio.to_thread(router_ssh_exec, cn, '/etc/storage/update_script.sh --version 2>&1 | head -1'))
         if ok:
             # Extract version from output like "vpn-update: ... v1 ..."
             ver = out.strip().split('\n')[0] if out.strip() else "?"
@@ -13002,7 +13002,7 @@ async def ssh_ping_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
             results.append(f"🟡 <b>{cn}</b> — нет IP в ipp.txt")
             done += 1
         else:
-            ok, out = router_ssh_exec(cn, "uptime")
+            ok, out = (await asyncio.to_thread(router_ssh_exec, cn, "uptime"))
             if ok:
                 results.append(f"🟢 <b>{cn}</b> ({ip}) — {out[:80]}")
             else:
@@ -13104,7 +13104,7 @@ async def ssh_router_status(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
     await safe_edit_text(q, context, f"🔍 Подключаюсь к <b>{cn}</b>...", parse_mode="HTML")
     cmd = ROUTER_STATUS_CMD
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok:
         # Parse and format output nicely
         lines_raw = out.strip().split('\n')
@@ -13420,7 +13420,7 @@ async def ssh_mf_do_block(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
         await q.message.edit_text("❌ Неверный MAC.", reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]))
         return
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok and "BLOCK_OK" in out:
         fmt_mac = ':'.join(mac_raw[i:i+2] for i in range(0, 12, 2)) if len(mac_raw) == 12 else mac_raw
         vendor = _oui_vendor(fmt_mac)
@@ -13473,7 +13473,7 @@ async def ssh_mf_do_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         await q.message.edit_text("❌ Неверный MAC.", reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]))
         return
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok and "UNBLOCK_OK" in out:
         fmt_mac = ':'.join(mac_raw[i:i+2] for i in range(0, 12, 2)) if len(mac_raw) == 12 else mac_raw
         text = f"✅ Устройство <code>{escape(fmt_mac)}</code> разблокировано на <b>{cn}</b>"
@@ -13558,7 +13558,7 @@ async def ssh_wifipass_receive(update: Update, context: ContextTypes.DEFAULT_TYP
         return True
     cmd = _wifipass_cmd(band, password)
     msg = await update.message.reply_text(f"🔑 Меняю пароль WiFi на <b>{cn}</b>...", parse_mode="HTML")
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     band_label = {"2g": "2.4GHz", "5g": "5GHz", "both": "оба диапазона"}.get(band, band)
     if ok and "WIFIPASS_OK" in out:
         warn = ""
@@ -13943,7 +13943,7 @@ async def ssh_dns_monitor_off(update: Update, context: ContextTypes.DEFAULT_TYPE
         "  echo 'DNS_LOG_ALREADY_OFF'; "
         "fi"
     )
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     kb = [[InlineKeyboardButton("◀️ Назад", callback_data=f'ssh_status:{cn}')]]
     if not ok:
         await q.message.edit_text(f"❌ Ошибка: {out}", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -13981,7 +13981,7 @@ async def ssh_update_script(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         cmd = f"wget -qO /tmp/update_script.sh http://{domain}/router/update_script.sh && echo OK || echo FAIL"
     else:
         cmd = "echo 'No domains configured'"
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     text = f"🔄 <b>{cn}</b>: {out}" if ok else f"❌ <b>{cn}</b>: {out}"
     kb = [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await q.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -14233,7 +14233,7 @@ async def ssh_heal_router(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
         # Save to flash
         "mtd_storage.sh save && echo HEALED_OK"
     )
-    ok, out = router_ssh_exec(cn, cmd)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok and "HEALED_OK" in out:
         text = f"🩹 <b>{cn}</b>: Вылечен. Перезагрузите роутер для применения."
         kb = [
@@ -14252,7 +14252,7 @@ async def ssh_reboot_router(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     if not r:
         await safe_edit_text(q, context, "Роутер не найден.")
         return
-    ok, out = router_ssh_exec(cn, "reboot")
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, "reboot"))
     text = f"🔁 <b>{cn}</b>: команда reboot отправлена." if ok else f"❌ <b>{cn}</b>: {out}"
     kb = [[InlineKeyboardButton("◀️ Назад", callback_data='ssh_routers')]]
     await q.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -14489,7 +14489,7 @@ async def oec_remote_show(update: Update, context: ContextTypes.DEFAULT_TYPE, cn
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='oec_menu')]]))
         return
     await safe_edit_text(q, context, f"🔍 Читаю конфиг <b>{cn}</b>...", parse_mode="HTML")
-    ok, out = router_ssh_exec(cn, OVPN_EXT_DETECT_CMD)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, OVPN_EXT_DETECT_CMD))
     if not ok:
         await q.message.edit_text(f"❌ SSH ошибка: {out[:200]}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='oec_menu')]]))
@@ -14605,7 +14605,7 @@ async def _oec_apply_config(cn, lines):
     if not r:
         return False, f"❌ {cn}: не найден"
     # Detect path on this router
-    ok, out = router_ssh_exec(cn, OVPN_EXT_DETECT_CMD)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, OVPN_EXT_DETECT_CMD))
     if not ok:
         return False, f"❌ {cn}: SSH ошибка"
     path, old_content = _parse_ovpn_ext_output(out)
@@ -14636,7 +14636,7 @@ async def _oec_apply_config(cn, lines):
         f"cat > {path} << 'OVPNCFGEOF'\n{new_content}\nOVPNCFGEOF\n"
         f"mtd_storage.sh save 2>/dev/null && echo WRITE_OK || echo WRITE_FAIL"
     )
-    ok2, out2 = router_ssh_exec(cn, cmd)
+    ok2, out2 = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok2 and 'WRITE_OK' in out2:
         return True, f"✅ {cn}: записано"
     return False, f"❌ {cn}: ошибка записи"
@@ -14724,7 +14724,7 @@ async def oec_full_show(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: 
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='oec_menu')]]))
         return
     await safe_edit_text(q, context, f"🔍 Читаю конфиг <b>{cn}</b>...", parse_mode="HTML")
-    ok, out = router_ssh_exec(cn, OVPN_EXT_DETECT_CMD)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, OVPN_EXT_DETECT_CMD))
     if not ok:
         await q.message.edit_text(f"❌ SSH ошибка: {out[:200]}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='oec_menu')]]))
@@ -14789,7 +14789,7 @@ async def _oec_write_full_config(cn, new_content):
     if not r:
         return False, f"❌ {cn}: не найден"
     # First detect path
-    ok, out = router_ssh_exec(cn, OVPN_EXT_DETECT_CMD)
+    ok, out = (await asyncio.to_thread(router_ssh_exec, cn, OVPN_EXT_DETECT_CMD))
     if not ok:
         return False, f"❌ {cn}: SSH ошибка"
     path, old_content = _parse_ovpn_ext_output(out)
@@ -14802,7 +14802,7 @@ async def _oec_write_full_config(cn, new_content):
         f"cat > {path} << 'OVPNCFGEOF'\n{final_content}\nOVPNCFGEOF\n"
         f"mtd_storage.sh save 2>/dev/null && echo WRITE_OK || echo WRITE_FAIL"
     )
-    ok2, out2 = router_ssh_exec(cn, cmd)
+    ok2, out2 = (await asyncio.to_thread(router_ssh_exec, cn, cmd))
     if ok2 and 'WRITE_OK' in out2:
         return True, f"✅ {cn}: записано"
     return False, f"❌ {cn}: ошибка записи"
@@ -23985,7 +23985,7 @@ async def gtpl_exec(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_idx:
         f"echo -e '{service_content}' > {GOST_SERVICE_PATH} && "
         "systemctl daemon-reload && systemctl enable gost && systemctl restart gost && echo GOST_CONF_OK"
     )
-    ok, out = ssh_exec(front_ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, front_ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     kb = [[InlineKeyboardButton("📋 Шаблоны GOST", callback_data='gtpl_menu'),
            InlineKeyboardButton("🌐 GOST", callback_data='gost_menu')]]
     if ok and "GOST_CONF_OK" in out:
@@ -24492,7 +24492,7 @@ async def gost_install(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: s
         "nohup bash /tmp/gost_install.sh > /tmp/gost_install.log 2>&1 & "
         "echo BG_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], start_cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], start_cmd))
     if not ok or "BG_OK" not in out:
         await safe_edit_text(q, context,
             f"❌ Не удалось запустить установку на {ip}:\n<pre>{escape(out[:2000])}</pre>",
@@ -24506,7 +24506,7 @@ async def gost_install(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: s
     for attempt in range(30):
         await asyncio.sleep(10)
         elapsed = (attempt + 1) * 10
-        ok2, log = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], check_cmd)
+        ok2, log = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], check_cmd))
         if "GOST_OK:" in log:
             ver = log.split("GOST_OK:")[-1].split("\n")[0].split("__")[0].strip()
             await safe_edit_text(q, context,
@@ -24645,7 +24645,7 @@ async def gost_rule_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"sed -i '/^ExecStart=/ s|$|{new_l}|' {GOST_SERVICE_PATH} && "
                 "systemctl daemon-reload && systemctl restart gost && echo RULE_ADDED_OK"
             )
-            ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+            ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
             if ok and "RULE_ADDED_OK" in out:
                 await msg.edit_text(
                     f"✅ Правило добавлено на {ip}:\n"
@@ -24707,7 +24707,7 @@ async def gost_rule_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"echo -e '{service_content}' > {GOST_SERVICE_PATH} && "
         "systemctl daemon-reload && systemctl enable gost && systemctl restart gost && echo GOST_CONF_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok and "GOST_CONF_OK" in out:
         rules_txt = "\n".join(
             f"  <code>{r['proto']}://:{r['local_port']} → {r['remote_ip']}:{r['remote_port']}</code>"
@@ -24731,7 +24731,7 @@ async def gost_show_config(update: Update, context: ContextTypes.DEFAULT_TYPE, i
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
         return
     msg = await safe_edit_text(q, context, f"⏳ Читаю конфиг с <code>{ip}</code>...", parse_mode="HTML")
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], f"cat {GOST_SERVICE_PATH} 2>/dev/null || echo NO_SERVICE")
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], f"cat {GOST_SERVICE_PATH} 2>/dev/null || echo NO_SERVICE"))
     if ok:
         await safe_edit_text(q, context,
             f"📄 <b>Конфиг GOST на {ip}:</b>\n<pre>{escape(out[:3500])}</pre>",
@@ -24780,7 +24780,7 @@ async def _gost_simple_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, i
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
         return
     msg = await safe_edit_text(q, context, f"⏳ {title} <code>{ip}</code>...", parse_mode="HTML")
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok:
         await safe_edit_text(q, context,
             f"{success_msg}\n<pre>{escape(out[:3000])}</pre>",
@@ -24833,7 +24833,7 @@ async def gost_backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, ip
         f"{GOST_BIN} {GOST_SERVICE_PATH} 2>/dev/null && "
         f"ls -1t {GOST_BACKUP_DIR}/*.tar.gz | head -5 && echo BACKUP_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok and "BACKUP_OK" in out:
         await safe_edit_text(q, context,
             f"💾 Бэкап создан на <code>{ip}</code>:\n<pre>{escape(out.replace('BACKUP_OK','').strip()[:2000])}</pre>",
@@ -24855,8 +24855,8 @@ async def gost_restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         return
     # First list available backups
     msg = await safe_edit_text(q, context, f"⏳ Ищу бэкапы на <code>{ip}</code>...", parse_mode="HTML")
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"],
-        f"ls -1t {GOST_BACKUP_DIR}/*.tar.gz 2>/dev/null")
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"],
+        f"ls -1t {GOST_BACKUP_DIR}/*.tar.gz 2>/dev/null"))
     if not ok or not out.strip():
         await safe_edit_text(q, context, f"Бэкапы не найдены на {ip}.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
@@ -24889,7 +24889,7 @@ async def gost_restore_apply(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"tar -xzf {GOST_BACKUP_DIR}/{fname} -C / && "
         "systemctl daemon-reload && systemctl restart gost && echo RESTORE_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok and "RESTORE_OK" in out:
         await safe_edit_text(q, context,
             f"✅ Бэкап {fname} восстановлен на <code>{ip}</code>, GOST перезапущен.",
@@ -24929,7 +24929,7 @@ async def gost_optimize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         "sysctl net.ipv4.ip_forward net.core.default_qdisc net.ipv4.tcp_congestion_control "
         "net.ipv4.tcp_fastopen 2>/dev/null && echo OPTIMIZE_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok and "OPTIMIZE_OK" in out:
         await safe_edit_text(q, context,
             f"🚀 TCP/UDP оптимизация применена на <code>{ip}</code>:\n<pre>{escape(out.replace('OPTIMIZE_OK','').strip()[:2000])}</pre>",
@@ -24954,7 +24954,7 @@ async def gost_uninstall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE,
         "systemctl stop gost 2>/dev/null ; systemctl disable gost 2>/dev/null ; "
         f"rm -f {GOST_BIN} {GOST_SERVICE_PATH} && systemctl daemon-reload && echo UNINSTALL_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
     if ok and "UNINSTALL_OK" in out:
         await safe_edit_text(q, context, f"✅ GOST удалён с <code>{ip}</code>", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data='gost_menu')]]))
@@ -25230,8 +25230,8 @@ async def wiz_gtpl_apply(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl
         ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], start_cmd, 120)
     if not ok or "GOST_OK:" not in out:
         # Try anyway — maybe GOST already installed
-        ok_check, out_check = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"],
-                                        f"{GOST_BIN} -V 2>/dev/null && echo GOST_EXISTS || echo NO_GOST")
+        ok_check, out_check = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"],
+                                        f"{GOST_BIN} -V 2>/dev/null && echo GOST_EXISTS || echo NO_GOST"))
         if "GOST_EXISTS" not in out_check:
             kb = [[InlineKeyboardButton("◀️ GOST меню", callback_data='gost_menu')]]
             await q.message.edit_text(
@@ -25263,7 +25263,7 @@ async def wiz_gtpl_apply(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl
         f"echo -e '{service_content}' > {GOST_SERVICE_PATH} && "
         "systemctl daemon-reload && systemctl enable gost && systemctl restart gost && echo GOST_CONF_OK"
     )
-    ok2, out2 = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok2, out2 = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
 
     r_disp = "\n".join(
         f"  {r['proto']}://:{r['local_port']} → {r['remote_ip']}:{r['remote_port']}"
@@ -25548,8 +25548,8 @@ async def _wiz_full_gost_auto(message, ip: str, srv: dict, tpl: dict):
     ok, out = await asyncio.to_thread(
         ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], start_cmd, 120)
     if not ok or "GOST_OK:" not in out:
-        ok_check, out_check = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"],
-                                        f"{GOST_BIN} -V 2>/dev/null && echo GOST_EXISTS || echo NO_GOST")
+        ok_check, out_check = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"],
+                                        f"{GOST_BIN} -V 2>/dev/null && echo GOST_EXISTS || echo NO_GOST"))
         if "GOST_EXISTS" not in out_check:
             kb = [[InlineKeyboardButton("◀️ GOST меню", callback_data='gost_menu')]]
             await progress.edit_text(
@@ -25583,7 +25583,7 @@ async def _wiz_full_gost_auto(message, ip: str, srv: dict, tpl: dict):
         f"echo -e '{service_content}' > {GOST_SERVICE_PATH} && "
         "systemctl daemon-reload && systemctl enable gost && systemctl restart gost && echo GOST_CONF_OK"
     )
-    ok2, out2 = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd)
+    ok2, out2 = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], cmd))
 
     r_disp = "\n".join(
         f"  {r['proto']}://:{r['local_port']} → {r['remote_ip']}:{r['remote_port']}"
@@ -25912,11 +25912,11 @@ async def gost_getroot_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         if ok and "ROOT_ENABLED_OK" in out:
             # Wait for sshd to restart, then verify root login
             await asyncio.sleep(3)
-            ok2, out2 = ssh_exec(ip, 22, "root", root_pass, "whoami")
+            ok2, out2 = (await asyncio.to_thread(ssh_exec, ip, 22, "root", root_pass, "whoami"))
             if not (ok2 and "root" in out2):
                 # Retry once after extra wait
                 await asyncio.sleep(3)
-                ok2, out2 = ssh_exec(ip, 22, "root", root_pass, "whoami")
+                ok2, out2 = (await asyncio.to_thread(ssh_exec, ip, 22, "root", root_pass, "whoami"))
             if ok2 and "root" in out2:
                 await msg.edit_text(
                     f"✅ <b>Root доступ включён на {ip}</b>\n\n"
@@ -26195,7 +26195,7 @@ async def fwd_tpl_exec(update: Update, context: ContextTypes.DEFAULT_TYPE, tpl_i
         parse_mode="HTML")
 
     install_cmd = fwd_tpl_cmd(tpl)
-    ok, out = ssh_exec(front_ip, 22, srv["ssh_user"], srv["ssh_pass"], install_cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, front_ip, 22, srv["ssh_user"], srv["ssh_pass"], install_cmd))
     kb = [[InlineKeyboardButton("📋 Шаблоны", callback_data='fwd_tpl_menu'),
            InlineKeyboardButton("🔀 PPTP форвард", callback_data='pptp_fwd_menu')]]
     if ok and "PPTP_FWD_OK" in out:
@@ -26464,7 +26464,7 @@ async def pptp_fwd_apply_rules(update: Update, context: ContextTypes.DEFAULT_TYP
             "netfilter-persistent save 2>/dev/null || "
             "service iptables save 2>/dev/null"
         )
-        ok, out = ssh_exec(front_ip, 22, srv["ssh_user"], srv["ssh_pass"], install_cmd)
+        ok, out = (await asyncio.to_thread(ssh_exec, front_ip, 22, srv["ssh_user"], srv["ssh_pass"], install_cmd))
         if ok and "PPTP_FWD_OK" in out:
             srv["pptp_backend"] = backend
             if ovpn_rules:
@@ -26517,7 +26517,7 @@ async def pptp_fwd_apply_rules(update: Update, context: ContextTypes.DEFAULT_TYP
             "netfilter-persistent save 2>/dev/null || service iptables save 2>/dev/null ; "
             "iptables -t nat -S PREROUTING 2>/dev/null | grep -q '1723' && echo PPTP_CHANGE_OK || echo PPTP_CHANGE_FAIL"
         )
-        ok, out = ssh_exec(front_ip, 22, srv["ssh_user"], srv["ssh_pass"], change_cmd)
+        ok, out = (await asyncio.to_thread(ssh_exec, front_ip, 22, srv["ssh_user"], srv["ssh_pass"], change_cmd))
         if ok and "PPTP_CHANGE_OK" in out:
             srv["pptp_backend"] = backend
             if ovpn_rules:
@@ -26562,7 +26562,7 @@ async def pptp_fwd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE, ip
         "netfilter-persistent save 2>/dev/null || service iptables save 2>/dev/null ; "
         "echo PPTP_DEL_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], remove_cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], remove_cmd))
     if ok and "PPTP_DEL_OK" in out:
         srv.pop("pptp_backend", None)
         save_gost_servers(servers)
@@ -26597,7 +26597,7 @@ async def pptp_fwd_status(update: Update, context: ContextTypes.DEFAULT_TYPE, ip
         "conntrack -C 2>/dev/null || echo 'conntrack N/A' ; "
         "echo STATUS_OK"
     )
-    ok, out = ssh_exec(ip, 22, srv["ssh_user"], srv["ssh_pass"], status_cmd)
+    ok, out = (await asyncio.to_thread(ssh_exec, ip, 22, srv["ssh_user"], srv["ssh_pass"], status_cmd))
     saved_pptp = srv.get("pptp_backend", "не задан")
     saved_ovpn = srv.get("ovpn_backend", "не задан")
     if ok and "STATUS_OK" in out:
