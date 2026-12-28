@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.55"
+BOT_VERSION = "HYBRID OVPN+RR v2.56"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -12212,7 +12212,7 @@ async def note_view(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: int
 async def note_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    context.user_data.pop('await_note_edit', None)
+    _clear_awaits(context)          # a forgotten input from another screen used to eat the note
     context.user_data['await_note_add'] = True
     await safe_edit_text(q, context,
         "📝 Напишите текст заметки:",
@@ -12243,7 +12243,7 @@ async def note_edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE, id
     if idx >= len(notes):
         await safe_edit_text(q, context, "Заметка не найдена.")
         return
-    context.user_data.pop('await_note_add', None)
+    _clear_awaits(context)
     context.user_data['await_note_edit'] = idx
     await safe_edit_text(q, context,
         f"✏️ Текущий текст:\n<code>{escape(notes[idx]['text'][:500])}</code>\n\n"
