@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.57"
+BOT_VERSION = "HYBRID OVPN+RR v2.58"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -22418,6 +22418,10 @@ def ipc_check(ip: str, cn: str = None) -> tuple:
         return None, f"роутера проверки «{cn}» нет в списке"
     if cn not in get_online_clients():
         return None, f"роутер проверки {cn} не в сети"
+    if _router_front_ip(cn) == ip:
+        # its own tunnel runs to this front: the stream shares the line with
+        # it and the route juggling can cut it (mahri_07 «не ответил»)
+        return None, f"{cn} сам работает через этот IP — им не проверить"
     ok, out = ssh_exec(ip, 22, e.get("ssh_user", "root"), e.get("ssh_pass", ""), _ipc_front_cmd())
     if not ok or "SRV_OK" not in out:
         return None, f"не удалось запустить отдачу на фронте: {out[:100]}"
@@ -22425,6 +22429,18 @@ def ipc_check(ip: str, cn: str = None) -> tuple:
     if not ok:
         return None, f"{cn}: {out[:100]}"
     return ipc_parse(out)
+
+
+def _router_front_ip(cn: str) -> str:
+    """The front this router's own tunnel goes to: its group's IP, else its ISP's."""
+    try:
+        gid = ip_group_of(cn)
+        if gid:
+            return load_ip_groups().get(gid, {}).get("ip", "") or ""
+        isp = load_routers().get(cn, {}).get("isp", "")
+        return _get_current_isp_ip(isp) if isp in ISP_LIST else ""
+    except Exception:
+        return ""
 
 
 def ipc_routers() -> tuple:
@@ -22455,8 +22471,13 @@ def ipc_check_dual(ip: str) -> dict:
         return {"verdict": "clean", "mbps": m2, "err": "", "detail": detail}
     if m1 is None and m2 is None:
         return {"verdict": None, "mbps": None, "err": e1, "detail": detail}
-    slow = [m for m in (m1, m2) if m is not None]
-    return {"verdict": "shaped", "mbps": max(slow), "err": "", "detail": detail}
+    if m1 is None or m2 is None:
+        # one slow reading and the other router failed: not confirmed. One
+        # probe alone called almost every IP shaped (ASTU 0.3 on mahri's IP
+        # while mahri itself pulled 4.5 through it).
+        return {"verdict": None, "mbps": None, "err": "не подтвердилось вторым роутером",
+                "unsure": True, "detail": detail}
+    return {"verdict": "shaped", "mbps": max(m1, m2), "err": "", "detail": detail}
 
 
 async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
@@ -22547,6 +22568,9 @@ async def ipc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
     elif dual["verdict"] == "clean":
         shp_unmark_shaped(ip)
         text = f"✅ <code>{ip}</code>: <b>{escape(dual['detail'])} Мбит/с</b> — чистый (порог {thr})."
+    elif dual.get("unsure"):
+        text = (f"❔ <code>{ip}</code>: {escape(dual['detail'])} — медленно только на одном, "
+                f"второй не смог проверить. Шейпинг не подтверждён, IP не помечаю.")
     else:
         text = f"⚠️ <code>{ip}</code>: проверка не удалась — {escape(dual['detail'])}"
     e = next((x for x in load_ip_pool() if x["ip"] == ip), {})
