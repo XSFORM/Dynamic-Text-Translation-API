@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.58"
+BOT_VERSION = "HYBRID OVPN+RR v2.59"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7994,6 +7994,7 @@ async def awaited_slash_text_handler(update: Update, context: ContextTypes.DEFAU
 
 async def universal_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
+    _lag_now["what"] = "текст"; _lag_now["ts"] = time.monotonic()
     # Handle reply keyboard quick buttons
     text = update.message.text.strip() if update.message.text else ""
     handler = _REPLY_KB_MAP.get(text)
@@ -8352,6 +8353,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Доступ запрещён.", show_alert=True); return
     await q.answer()
     data = q.data
+    _lag_now["what"] = f"кнопка {data}"; _lag_now["ts"] = time.monotonic()
 
     # --- Clear stale await_* flags on button press (prevents cross-menu input capture) ---
     # Callbacks that are part of an ongoing multi-step input flow — do NOT clear:
@@ -27921,6 +27923,98 @@ async def dla_start_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =====================================================================
 #  MAIN
 # =====================================================================
+# =====================================================================
+#  STALL WATCHDOG — find out what freezes the bot
+# =====================================================================
+# Buttons are handled one at a time; when one handler hangs (or the event
+# loop itself is blocked by a slow call), everything else waits and then
+# arrives in a burst («Добро пожаловать» ×7). A plain thread watches both
+# and, on a stall, writes every thread's stack to LAG_FILE.
+LAG_FILE = "/root/monitor_bot/stalls.log"
+LAG_LOOP_S = 8        # event loop did not tick for this long
+LAG_QUEUE_S = 20      # updates waiting this long behind one handler
+BOT_THREADS = 64      # threads for to_thread: SSH waits are long, not CPU
+_lag_now = {"what": "", "ts": 0.0}
+_lag_events = []      # filled by the thread, sent by the loop
+
+
+def _lag_dump(kind: str, secs: float, app, loop=None) -> None:
+    import sys as _sys
+    ex = getattr(loop, "_default_executor", None)
+    qn = ex._work_queue.qsize() if ex is not None and hasattr(ex, "_work_queue") else -1
+    uq = app.update_queue.qsize() if app is not None else -1
+    head = (f"{datetime.now():%d.%m %H:%M:%S} {kind} {secs:.0f}s · ждут кнопок/сообщений: {uq} · "
+            f"ждут потоков: {qn} · последнее: {_lag_now['what']}")
+    lines = [head]
+    names = {t.ident: t.name for t in threading.enumerate()}
+    me = threading.get_ident()
+    for tid, fr in _sys._current_frames().items():
+        if tid == me:
+            continue
+        st = traceback.extract_stack(fr)
+        mine = [f"{f.name}:{f.lineno}" for f in st if f.filename.endswith("bot.py")]
+        if mine:
+            lines.append(f"  [{names.get(tid, tid)}] " + " → ".join(mine[-6:]))
+    try:
+        with open(LAG_FILE, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n\n")
+        if os.path.getsize(LAG_FILE) > 300_000:
+            with open(LAG_FILE, encoding="utf-8") as f:
+                tail = f.read()[-150_000:]
+            with open(LAG_FILE, "w", encoding="utf-8") as f:
+                f.write(tail)
+    except Exception:
+        pass
+    _lag_events.append(lines)
+
+
+def _lag_thread(loop, app):
+    beat = [time.monotonic()]
+
+    def _tick():
+        beat[0] = time.monotonic()
+        loop.call_later(1, _tick)
+    loop.call_soon_threadsafe(_tick)
+    loop_stuck = q_since = 0.0
+    while True:
+        time.sleep(1)
+        now = time.monotonic()
+        lag = now - beat[0]
+        if lag > LAG_LOOP_S and not loop_stuck:
+            loop_stuck = now
+            _lag_dump("цикл бота стоял", lag, app, loop)
+        elif lag < 2:
+            loop_stuck = 0.0
+        try:
+            backlog = app.update_queue.qsize()
+        except Exception:
+            backlog = 0
+        if backlog:
+            q_since = q_since or now
+            if now - q_since > LAG_QUEUE_S:
+                _lag_dump("кнопки ждут обработчик", now - q_since, app, loop)
+                q_since = now + 300          # at most one dump per 5 min of one stall
+        else:
+            q_since = 0.0
+
+
+async def lag_watch(app):
+    """Starts the watchdog thread and sends its findings (silently)."""
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(_TPE(max_workers=BOT_THREADS, thread_name_prefix="bot"))
+    threading.Thread(target=_lag_thread, args=(loop, app), daemon=True, name="lag-watch").start()
+    while True:
+        await asyncio.sleep(5)
+        while _lag_events:
+            lines = _lag_events.pop(0)
+            text = "⏱ <b>Бот подвис</b>\n<code>" + escape("\n".join(lines)[:3300]) + "</code>"
+            try:
+                await admin_notify(app.bot, ADMIN_ID, text, parse_mode="HTML", disable_notification=True)
+            except Exception:
+                pass
+
+
 async def post_init(application):
     global _admin_app
     _admin_app = application
@@ -27965,6 +28059,7 @@ def main():
     loop.create_task(ipsrc_pending_watcher(app))
     loop.create_task(shaping_watch(app))
     loop.create_task(fw_watch(app))
+    loop.create_task(lag_watch(app))
     loop.create_task(fc_audit_watch(app))
     loop.create_task(aws_static_sweeper(app))
     loop.create_task(aws_account_watch(app))
