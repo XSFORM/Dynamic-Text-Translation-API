@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.56"
+BOT_VERSION = "HYBRID OVPN+RR v2.57"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -7538,6 +7538,7 @@ async def _reply_kb_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     grp_entries = {}   # gid -> entries (group wins over ISP)
     cnt_online = cnt_offline = cnt_disabled = cnt_pptp = 0
     max_name = max((len(f[:-5]) for f in files), default=10)
+    razr_entries = []
     for f in files:
         name = f[:-5]
         r = routers.get(name, {})
@@ -7551,6 +7552,9 @@ async def _reply_kb_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 r.pop("vpn_type_ts", None)
                 is_pptp = False
         padded = name.ljust(max_name)
+        if r.get("razr"):
+            razr_entries.append(f"🟣 <code>{padded}</code>")
+            continue
         if is_client_ccd_disabled(name):
             cnt_disabled += 1
             entry = f"⛔ <code>{padded}</code>"
@@ -7595,12 +7599,108 @@ async def _reply_kb_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"🟡 PPTP: <b>{cnt_pptp}</b>")
     lines.append(f"🔴 Оффлайн: <b>{cnt_offline}</b>")
     lines.append(f"⛔ Отключены: <b>{cnt_disabled}</b>")
+    if razr_entries:
+        lines.insert(-5 if cnt_pptp else -4, f"\n<b>── 🟣 У Razr ({len(razr_entries)}) ──</b>\n" + "\n".join(razr_entries))
+        lines.append(f"🟣 У Razr: <b>{len(razr_entries)}</b>")
     lines.append(f"📊 Всего: <b>{cnt_online + cnt_pptp + cnt_offline + cnt_disabled}</b>")
     kb = [[InlineKeyboardButton("🔄 Обновить", callback_data='stats'),
            InlineKeyboardButton("◀️ Меню", callback_data='menu_openvpn')]]
     await update.message.reply_text("\n".join(lines),
         parse_mode="HTML", disable_web_page_preview=True,
         reply_markup=InlineKeyboardMarkup(kb))
+
+# =====================================================================
+#  RAZR — routers handed over to Razr Network
+# =====================================================================
+# Their installer turns our OpenVPN client off and later locks the admin
+# password, so such a router is gone for the bot. Marking it keeps it out
+# of the red list, groups, shaping watch and the firewall; preparing it
+# first removes our TikTok block and DNS redirect (their DNS would hit it).
+
+def razr_mark(cn: str, on: bool) -> list:
+    """Set/clear the flag. Marking also takes it out of every IP group.
+    Returns names of the groups it left."""
+    routers = load_routers()
+    if cn not in routers:
+        return []
+    left = []
+    if on:
+        routers[cn]["razr"] = True
+        ipg = load_ip_groups()
+        for gid, g in ipg.items():
+            if cn in g.get("routers", []):
+                g["routers"] = [x for x in g["routers"] if x != cn]
+                left.append(g.get("name", gid))
+        if left:
+            save_ip_groups(ipg)
+    else:
+        routers[cn].pop("razr", None)
+    save_routers(routers)
+    return left
+
+
+async def razr_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    routers = load_routers()
+    marked = sorted((cn for cn, r in routers.items() if r.get("razr")), key=_natural_key)
+    lines = ["🟣 <b>Razr</b>",
+             "Роутеры, отданные Razr: бот их не наблюдает, не держит в группах и не трогает файрволом.", ""]
+    lines += [f"🟣 {escape(cn)}" for cn in marked] or ["Пока никого."]
+    if note:
+        lines += ["", note]
+    kb = [[InlineKeyboardButton("➕ Перевести роутер на Razr", callback_data='razr_pick')]]
+    kb += [[InlineKeyboardButton(f"↩️ Вернуть {cn}", callback_data=f'razr_back:{cn}')] for cn in marked]
+    kb.append([InlineKeyboardButton("◀️ SSH Роутеры", callback_data='ssh_routers')])
+    await safe_edit_text(update.callback_query, context, "\n".join(lines),
+                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def razr_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    routers = load_routers()
+    online = get_online_clients()
+    btns = [InlineKeyboardButton(("🟢 " if cn in online else "🔴 ") + cn, callback_data=f'razr_ask:{cn}')
+            for cn in sorted(routers, key=_natural_key) if not routers[cn].get("razr")]
+    kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    kb.append([InlineKeyboardButton("◀️ Razr", callback_data='razr_menu')])
+    await safe_edit_text(update.callback_query, context,
+        "🟣 Какой роутер переводим на Razr?\n🟢 онлайн — бот сначала снимет с него наш файрвол.",
+        reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def razr_ask(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    online = cn in get_online_clients()
+    gid = ip_group_of(cn)
+    g = load_ip_groups().get(gid, {}) if gid else {}
+    txt = [f"🟣 <b>{escape(cn)}</b> → Razr", ""]
+    txt.append("1. Сниму наш блок TikTok, перехват DNS и обход с роутера." if online else
+               "1. ⚠️ Роутер не в сети — наш файрвол снять не смогу. Перед установкой Razr удали руками "
+               "блок <code># RR-FW BEGIN … END</code> из dnsmasq.conf и post_iptables_script.sh.")
+    if g:
+        txt.append(f"2. Уберу из группы <b>{escape(g.get('name', gid))}</b>.")
+    txt.append(("3." if g else "2.") + " Перестану наблюдать за ним и показывать красным.")
+    kb = [[InlineKeyboardButton("✅ Перевести", callback_data=f'razr_go:{cn}')],
+          [InlineKeyboardButton("◀️ Назад", callback_data='razr_pick')]]
+    await safe_edit_text(update.callback_query, context, "\n".join(txt),
+                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def razr_go(update: Update, context: ContextTypes.DEFAULT_TYPE, cn: str):
+    q = update.callback_query
+    online = cn in get_online_clients()
+    await safe_edit_text(q, context, f"🟣 {escape(cn)}: готовлю…", parse_mode="HTML")
+    left = razr_mark(cn, True)        # first: its firewall wish is now empty
+    note = [f"🟣 <b>{escape(cn)}</b> переведён на Razr."]
+    if left:
+        note.append("Убран из групп: " + ", ".join(escape(x) for x in left))
+    if online:
+        ok, msg = await asyncio.to_thread(fw_apply_one, cn)
+        note.append(("🧹 Наш файрвол снят: " + escape(msg)) if ok else
+                    ("⚠️ Файрвол снять не удалось: " + escape(msg[-150:]) +
+                     " — удали блок RR-FW руками перед установкой Razr."))
+    else:
+        note.append("⚠️ Роутер не в сети — блок RR-FW удали руками перед установкой Razr.")
+    note.append("Теперь можно ставить Razr через их приложение.")
+    await razr_menu(update, context, "\n".join(note))
+
 
 def _ssh_menu_kb(count: int) -> list:
     """Shared SSH Роутеры keyboard buttons."""
@@ -7626,7 +7726,8 @@ def _ssh_menu_kb(count: int) -> list:
         [InlineKeyboardButton("📶 Спидтест", callback_data='ssh_speed_menu')],
         [InlineKeyboardButton("🏷 ISP тег роутера", callback_data='ssh_isp_tag')],
         [InlineKeyboardButton("👁 Ожидание онлайн", callback_data='cn_watch_menu')],
-        [InlineKeyboardButton("👥 Дилеры", callback_data='dla_menu')],
+        [InlineKeyboardButton("👥 Дилеры", callback_data='dla_menu'),
+         InlineKeyboardButton("🟣 Razr", callback_data='razr_menu')],
         [InlineKeyboardButton("🏠 В главное меню", callback_data='home')],
     ]
 
@@ -8281,6 +8382,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _stats_routers_dirty = False
         # Find max name length for alignment
         max_name = max((len(f[:-5]) for f in files), default=10)
+        razr_entries = []
         for f in files:
             name = f[:-5]
             r = routers.get(name, {})
@@ -8295,6 +8397,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     _stats_routers_dirty = True
                     is_pptp = False
             padded = name.ljust(max_name)
+            if r.get("razr"):
+                razr_entries.append(f"🟣 <code>{padded}</code>")
+                continue
             if is_client_ccd_disabled(name):
                 cnt_disabled += 1
                 entry = f"⛔ <code>{padded}</code>"
@@ -8344,6 +8449,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"🟡 PPTP: <b>{cnt_pptp}</b>")
         lines.append(f"🔴 Оффлайн: <b>{cnt_offline}</b>")
         lines.append(f"⛔ Отключены: <b>{cnt_disabled}</b>")
+        if razr_entries:
+            lines.insert(-5 if cnt_pptp else -4, f"\n<b>── 🟣 У Razr ({len(razr_entries)}) ──</b>\n" + "\n".join(razr_entries))
+            lines.append(f"🟣 У Razr: <b>{len(razr_entries)}</b>")
         lines.append(f"📊 Всего: <b>{cnt_online + cnt_pptp + cnt_offline + cnt_disabled}</b>")
         if _stats_routers_dirty:
             save_routers(routers)
@@ -9033,6 +9141,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data[cancel_key] = True
         await update.callback_query.answer("⏹ Отмена...")
     # --- CN Watch ---
+    elif data == 'razr_menu':
+        await razr_menu(update, context)
+    elif data == 'razr_pick':
+        await razr_pick(update, context)
+    elif data.startswith('razr_ask:'):
+        await razr_ask(update, context, data[len('razr_ask:'):])
+    elif data.startswith('razr_go:'):
+        await razr_go(update, context, data[len('razr_go:'):])
+    elif data.startswith('razr_back:'):
+        cn = data[len('razr_back:'):]
+        razr_mark(cn, False)
+        await razr_menu(update, context, f"↩️ <b>{escape(cn)}</b> снова наш. Когда он вернётся в сеть, "
+                        f"файрвол встанет сам; в группу добавь, если нужно.")
     elif data == 'cn_watch_menu':
         await cn_watch_menu(update, context)
     elif data == 'cn_watch_add':
@@ -21498,7 +21619,7 @@ def fw_test_router(d: dict) -> str:
 
 def fw_list_routers(v: dict, d: dict) -> list:
     if v.get("scope") == "all":
-        return sorted(load_routers(), key=_natural_key)
+        return sorted((cn for cn, r in load_routers().items() if not r.get("razr")), key=_natural_key)
     t = fw_test_router(d)
     return [t] if t else []
 
@@ -22109,11 +22230,13 @@ def _shp_targets() -> list:
     ipg = load_ip_groups()
     out = []
     for gid, g in sorted(ipg.items()):
-        if g.get("ip") and g.get("routers"):
-            out.append((f"g:{gid}", f"👥 {g.get('name', gid)}", g["ip"], list(g["routers"])))
+        mem = [cn for cn in g.get("routers", []) if not routers.get(cn, {}).get("razr")]
+        if g.get("ip") and mem:
+            out.append((f"g:{gid}", f"👥 {g.get('name', gid)}", g["ip"], mem))
     for isp in ISP_LIST:
         ip = _get_current_isp_ip(isp)
-        members = [cn for cn, r in routers.items() if r.get("isp") == isp and not ip_group_of(cn, ipg)]
+        members = [cn for cn, r in routers.items() if r.get("isp") == isp and not ip_group_of(cn, ipg)
+                   and not r.get("razr")]
         if ip and members:
             icon = {"agts": "🏢", "telekom": "📡"}[isp]
             out.append((f"isp:{isp}", f"{icon} {ISP_NAMES[isp]}", ip, members))
