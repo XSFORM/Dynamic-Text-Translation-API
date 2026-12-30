@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.62"
+BOT_VERSION = "HYBRID OVPN+RR v2.63"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9943,6 +9943,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_probe(update, context)
     elif data == 'fw_apply':
         await fw_apply_now(update, context)
+    elif data == 'ipc_all_menu':
+        await ipc_all_menu(update, context)
+    elif data.startswith('ipc_all_go:'):
+        await ipc_all_start(update, context, data[len('ipc_all_go:'):])
+    elif data == 'ipc_all_cancel':
+        context.user_data['ipc_all_cancel'] = True     # stops after the IP being checked now
     elif data.startswith('ipc_run:'):
         asyncio.create_task(ipc_run(update, context, data.split(':', 1)[1]))
     elif data == 'shp_limdrop':
@@ -22520,7 +22526,122 @@ async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
     return "clean"
 
 
+def _ipc_all_targets(scope: str) -> list:
+    """[(ip, label, who)] for «check all»: all / spares / in work."""
+    out = []
+    for x in load_ip_pool():
+        ip = x.get("ip")
+        if not ip or host_is_swapping(ip):
+            continue
+        who = ", ".join(w.replace("группа ", "") for w in (ip_in_use(ip) or []))
+        if scope == "spare" and who:
+            continue
+        if scope == "work" and not who:
+            continue
+        out.append((ip, x.get("label", ""), who))
+    return out
+
+
+def _ipc_all_text(rows: list, total: int, now_ip: str = "", done: bool = False, cancelled: bool = False) -> str:
+    n_ok = sum(1 for r in rows if r[3] == "clean")
+    n_bad = sum(1 for r in rows if r[3] == "shaped")
+    n_unk = len(rows) - n_ok - n_bad
+    head = ("🔬 <b>Проверка IP завершена</b>" if done else "🔬 <b>Проверка IP</b>") + \
+           (" · ⏹ отменена" if cancelled else "") + \
+           f": {len(rows)}/{total} · ✅ {n_ok} · 🐌 {n_bad} · ❔ {n_unk}"
+    lines = [head]
+    if now_ip and not done:
+        lines.append(f"⏳ Сейчас: <code>{now_ip}</code> (до минуты)")
+    lines.append("")
+    icon = {"clean": "✅", "shaped": "🐌"}
+    order = {"shaped": 0, None: 1, "clean": 2} if done else {}
+    shown = sorted(rows, key=lambda r: order.get(r[3], 1)) if done else rows
+    for ip, label, who, verdict, detail in shown:
+        tag = escape(who) if who else "запас"
+        lines.append(f"{icon.get(verdict, '❔')} <code>{ip}</code> · {tag} — {escape(detail)[:60]}")
+    text = "\n".join(lines)
+    while len(text) > 3900 and len(lines) > 4:      # whole lines only, never broken HTML
+        lines.pop(3)
+        text = "\n".join(lines[:3] + ["…"] + lines[3:])
+    return text
+
+
+async def ipc_all_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    n_all, n_spare, n_work = (len(_ipc_all_targets(s)) for s in ("all", "spare", "work"))
+    kb = [[InlineKeyboardButton(f"🔬 Все IP пула ({n_all})", callback_data="ipc_all_go:all")],
+          [InlineKeyboardButton(f"🟢 Только запасные ({n_spare})", callback_data="ipc_all_go:spare")],
+          [InlineKeyboardButton(f"🔒 Только в работе — группы и провайдеры ({n_work})", callback_data="ipc_all_go:work")],
+          [InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")]]
+    await safe_edit_text(update.callback_query, context,
+        "🔬 <b>Проверить все IP на шейпинг</b>\nПо очереди, по 15–60 с на IP (две проверки разом мешали бы друг "
+        f"другу). {n_all} IP ≈ {max(1, n_all * 35 // 60)} мин. Бот в это время работает как обычно.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def ipc_all_start(update: Update, context: ContextTypes.DEFAULT_TYPE, scope: str):
+    q = update.callback_query
+    if context.user_data.get("ipc_all_running"):
+        await safe_edit_text(q, context, "⏳ Проверка всех IP уже идёт — дождись её или нажми «⏹ Отмена» под ней.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")]]))
+        return
+    if scope == "redo":
+        keep = set(context.user_data.get("ipc_all_shaped") or [])
+        targets = [t for t in _ipc_all_targets("all") if t[0] in keep]
+    else:
+        targets = _ipc_all_targets(scope)
+    if not targets:
+        await safe_edit_text(q, context, "Проверять нечего.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")]]))
+        return
+    context.user_data["ipc_all_running"] = True
+    context.user_data["ipc_all_cancel"] = False
+    msg = q.message
+    cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Отмена", callback_data="ipc_all_cancel")]])
+
+    async def _run():
+        rows = []
+        cancelled = False
+        try:
+            for ip, label, who in targets:
+                if context.user_data.get("ipc_all_cancel"):
+                    cancelled = True
+                    break
+                try:
+                    await msg.edit_text(_ipc_all_text(rows, len(targets), ip), parse_mode="HTML",
+                                        reply_markup=cancel_kb)
+                except Exception:
+                    pass
+                try:
+                    dual = await asyncio.wait_for(asyncio.to_thread(ipc_check_dual, ip), timeout=150)
+                except Exception as e:
+                    dual = {"verdict": None, "detail": f"ошибка: {type(e).__name__}"}
+                v = dual.get("verdict")
+                if v == "shaped":
+                    shp_mark_shaped(ip)
+                elif v == "clean":
+                    shp_unmark_shaped(ip)
+                rows.append((ip, label, who, v, dual.get("detail", "")))
+        finally:
+            context.user_data["ipc_all_running"] = False
+        shaped = [r[0] for r in rows if r[3] == "shaped"]
+        context.user_data["ipc_all_shaped"] = shaped
+        kb = []
+        if shaped:
+            kb.append([InlineKeyboardButton(f"🐌 Перепроверить шейпнутые ({len(shaped)})",
+                                            callback_data="ipc_all_go:redo")])
+        kb.append([InlineKeyboardButton("🔬 Ещё раз", callback_data="ipc_all_menu"),
+                   InlineKeyboardButton("◀️ К проверке", callback_data="ipc_menu")])
+        try:
+            await msg.edit_text(_ipc_all_text(rows, len(targets), done=True, cancelled=cancelled),
+                                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        except Exception as e:
+            logger.warning("ipc_all final: %s", e)
+
+    context.application.create_task(_run())
+
+
 async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+
     st = _shp_load()
     cn, cn2 = ipc_routers()
     onl = get_online_clients()
@@ -22549,6 +22670,7 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
     rows.sort(key=lambda r: r[0])      # in use first, then spares, then swapping
     kb = [r[1] for r in rows]
     lines.append("🔒 в работе (у кого) · 🟢 свободный запасной · 🐌 шейпнут недавно (6 ч не выдаётся) · ⏳ меняется")
+    kb.append([InlineKeyboardButton("🔬 Проверить все", callback_data="ipc_all_menu")])
     kb.append([InlineKeyboardButton(f"🔬 Роутер проверки: {cn}", callback_data="ipc_router"),
                InlineKeyboardButton(f"🔬 Второй: {cn2}", callback_data="ipc_router2")])
     kb.append([InlineKeyboardButton("✅ Проверка IP: новые, запасные, перед заменой" if st.get("ipc_on", True)
