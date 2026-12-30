@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.61"
+BOT_VERSION = "HYBRID OVPN+RR v2.62"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -22930,7 +22930,8 @@ async def _shp_pass(app, st: dict, only=None):
                 dropped = lim_drop_after_shaping(gid, list(members))
                 if dropped:
                     await asyncio.to_thread(lim_apply, True)
-                    action += " · лимит → " + lim_fmt(SHP_DROP_KBIT)
+                    was = max(k for _w, k in dropped)
+                    action += f" · лимит {was / 1000:g} → {lim_fmt(SHP_DROP_KBIT)}"
             except Exception as e:
                 logger.warning("lim drop %s: %s", gid, e)
         _shp_log_add({"ts": now, "key": key, "title": title, "ip": ip, "age_s": int(age),
