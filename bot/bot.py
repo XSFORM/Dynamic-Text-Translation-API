@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.60"
+BOT_VERSION = "HYBRID OVPN+RR v2.61"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -22352,6 +22352,11 @@ def _shp_swap_later(ip: str):
 # Shaped IP -> ~0.6 Мбит/с; clean -> the pace we send at.
 IPC_PORT = 80      # open by default in the Lightsail firewall; iptables fronts DNAT only 443/udp + 1723
 IPC_RATE_MBPS = 4          # enough to tell 0.6 from a free line; ~3 MB per check
+# The IP check reads a 4 Мбит/с stream straight from the front, past every
+# limit, so it needs its own bar. It used the watch threshold (0.8, kept low
+# because the watch measures through the client's 1.5 limit), and Telekom's
+# shaped 0.7–0.8 passed as «clean»: a shaped IP went back to the spares.
+IPC_THRESHOLD = 2.0
 IPC_WINDOW_S = 6
 IPC_SERVER_PY = r'''
 import os, socket, sys, time
@@ -22456,7 +22461,7 @@ def ipc_check_dual(ip: str) -> dict:
     got 6 Мбит/с): shaped only if the second one agrees. Fast on the first =
     clean, no second check needed. Returns {"verdict": "shaped"|"clean"|None,
     "mbps", "err", "detail": "ASTU 0.6 · pop 4.1"}."""
-    thr = _shp_load().get("threshold", 1.5)
+    thr = IPC_THRESHOLD
     c1, c2 = ipc_routers()
     m1, e1 = ipc_check(ip, c1)
     if m1 is not None and m1 >= thr:
@@ -22494,7 +22499,7 @@ async def swap_shape_verdict(ip: str, say=None, attempt: int = 0) -> str:
     except Exception as ex:
         dual = {"verdict": None, "mbps": None, "err": type(ex).__name__, "detail": type(ex).__name__}
     mbps, err = dual["mbps"], dual["err"]
-    thr = st.get("threshold", 1.5)
+    thr = IPC_THRESHOLD
     pre = f"[{attempt}] " if attempt else ""
     if say:
         try:
@@ -22525,7 +22530,7 @@ async def ipc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str
              f"<b>{escape(cn2)}</b> {'🟢' if cn2 in onl else '🔴 не в сети'}",
              "<i>Медленно на первом → перепроверка на втором; шейпнутым IP считается, только если медленно на обоих.</i>",
              f"Фронт ~{IPC_WINDOW_S} с отдаёт поток {IPC_RATE_MBPS} Мбит/с на порт {IPC_PORT}, роутер качает "
-             f"его напрямую (мимо VPN). Ниже {st.get('threshold', 1.5)} Мбит/с — IP шейпнутый.", ""]
+             f"его напрямую (мимо VPN). Ниже {IPC_THRESHOLD:g} Мбит/с (из {IPC_RATE_MBPS}) — IP шейпнутый.", ""]
     if note:
         lines += [note, ""]
     rows = []
@@ -22562,7 +22567,7 @@ async def ipc_run(update: Update, context: ContextTypes.DEFAULT_TYPE, ip: str):
     await safe_edit_text(q, context, f"🔬 Проверяю <code>{ip}</code> (~15–30 с)...", parse_mode="HTML")
     dual = await asyncio.to_thread(ipc_check_dual, ip)
     mbps = dual["mbps"]
-    thr = _shp_load().get("threshold", 1.5)
+    thr = IPC_THRESHOLD
     if dual["verdict"] == "shaped":
         shp_mark_shaped(ip)
         text = (f"🐌 <code>{ip}</code>: <b>{escape(dual['detail'])} Мбит/с</b> — IP шейпнутый "
