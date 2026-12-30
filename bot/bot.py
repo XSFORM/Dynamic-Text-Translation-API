@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.63"
+BOT_VERSION = "HYBRID OVPN+RR v2.64"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9929,6 +9929,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fw_menu(update, context)
     elif data.startswith('fw_t:'):
         await fw_toggle(update, context, data[5:])
+    elif data.startswith('fw_xt:'):
+        key, _, cn = data[len('fw_xt:'):].partition(':')
+        await fw_except_toggle(update, context, key, cn)
+    elif data.startswith('fw_x:'):
+        await fw_except_pick(update, context, data[len('fw_x:'):])
     elif data.startswith('fw_l:'):
         await fw_list(update, context, data[5:])
     elif data.startswith('fw_s:'):
@@ -21627,7 +21632,9 @@ def fw_test_router(d: dict) -> str:
 
 def fw_list_routers(v: dict, d: dict) -> list:
     if v.get("scope") == "all":
-        return sorted((cn for cn, r in load_routers().items() if not r.get("razr")), key=_natural_key)
+        skip = set(v.get("except") or [])          # routers let through this list (foto: TikTok for grandma)
+        return sorted((cn for cn, r in load_routers().items() if not r.get("razr") and cn not in skip),
+                      key=_natural_key)
     t = fw_test_router(d)
     return [t] if t else []
 
@@ -21920,10 +21927,60 @@ async def fw_list(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
             f"{'блок' if v['kind'] == 'block' else 'в обход VPN'}\n\n"
             + "\n".join(f"<code>{escape(x)}</code>" for x in v.get("domains", []))
             + "\n\n<i>Поддомены входят: tiktok.com = www.tiktok.com, m.tiktok.com…</i>")
+    exc = sorted(v.get("except") or [], key=_natural_key)
+    if exc:
+        text += "\n\n🙈 <b>Не действует на:</b> " + ", ".join(escape(x) for x in exc)
     await safe_edit_text(update.callback_query, context, text, parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("✏️ Изменить домены", callback_data=f"fw_e:{key}")],
+            [InlineKeyboardButton(f"🙈 Исключения ({len(exc)})", callback_data=f"fw_x:{key}")],
             [InlineKeyboardButton("◀️ Файрвол", callback_data="fw_menu")]]))
+
+
+async def fw_except_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str, note: str = ""):
+    """Routers this list does not apply to — tap to switch."""
+    d = fw_load()
+    v = d["lists"].get(key)
+    if not v:
+        await fw_menu(update, context); return
+    exc = set(v.get("except") or [])
+    routers = load_routers()
+    btns = [InlineKeyboardButton(("🙈 " if cn in exc else "") + cn, callback_data=f"fw_xt:{key}:{cn}")
+            for cn in sorted(routers, key=_natural_key) if not routers[cn].get("razr")]
+    kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    kb.append([InlineKeyboardButton("◀️ Назад", callback_data=f"fw_l:{key}")])
+    await safe_edit_text(update.callback_query, context,
+        f"🙈 <b>{escape(v['name'])}</b>: на каких роутерах не действует\n"
+        f"Нажми на роутер — 🙈 значит, у него «{escape(v['name'])}» снят. Применяется сразу, если роутер в сети."
+        + (f"\n\n{note}" if note else ""),
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def fw_except_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str, cn: str):
+    d = fw_load()
+    v = d["lists"].get(key)
+    if not v or cn not in load_routers():
+        await fw_menu(update, context); return
+    exc = list(v.get("except") or [])
+    on = cn not in exc
+    if on:
+        exc.append(cn)
+    else:
+        exc.remove(cn)
+    v["except"] = sorted(exc, key=_natural_key)
+    fw_save(d)
+    note = (f"🙈 {escape(cn)}: «{escape(v['name'])}» снят" if on else f"✅ {escape(cn)}: «{escape(v['name'])}» снова действует")
+    if cn in get_online_clients():
+        async def _apply():
+            try:
+                await asyncio.to_thread(fw_apply_one, cn)
+            except Exception as e:
+                logger.warning("fw except apply %s: %s", cn, e)
+        context.application.create_task(_apply())
+        note += " — применяю на роутере…"
+    else:
+        note += " — роутер не в сети, применится, когда появится."
+    await fw_except_pick(update, context, key, note)
 
 
 async def fw_edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
