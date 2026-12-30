@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 #  OPENVPN SECTION — Constants / Globals
 # =====================================================================
-BOT_VERSION = "HYBRID OVPN+RR v2.64"
+BOT_VERSION = "HYBRID OVPN+RR v2.65"
 TELEGRAPH_TOKEN_FILE = "/root/monitor_bot/telegraph_token.txt"
 TELEGRAPH_SHORT_NAME = "vpn-bot"
 TELEGRAPH_AUTHOR = "VPN Bot"
@@ -9927,6 +9927,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await mon_pick(update, context)
     elif data == 'fw_menu':
         await fw_menu(update, context)
+    elif data.startswith('fw_tq:'):
+        await fw_confirm(update, context, data[len('fw_tq:'):], "t")
+    elif data.startswith('fw_sq:'):
+        await fw_confirm(update, context, data[len('fw_sq:'):], "s")
     elif data.startswith('fw_t:'):
         await fw_toggle(update, context, data[5:])
     elif data.startswith('fw_xt:'):
@@ -21845,8 +21849,8 @@ def _fw_text_kb(note: str = ""):
             lines.append(f"  {v.get('icon', '')} {escape(v['name'])}: {'✅ вкл' if v.get('on') else '❌ выкл'}"
                          f" · {where} · {len(v.get('domains', []))} доменов")
             kb.append([InlineKeyboardButton(f"{v.get('icon', '')} {v['name']}: {'✅' if v.get('on') else '❌'}",
-                                            callback_data=f"fw_t:{key}"),
-                       InlineKeyboardButton(where, callback_data=f"fw_s:{key}"),
+                                            callback_data=f"fw_tq:{key}"),
+                       InlineKeyboardButton(where, callback_data=f"fw_sq:{key}"),
                        InlineKeyboardButton("📋", callback_data=f"fw_l:{key}")])
         lines.append("")
     lines.append("Синхронизация: " + ("✅ все роутеры в порядке" if not todo else
@@ -21897,6 +21901,41 @@ async def fw_apply_now(update: Update, context: ContextTypes.DEFAULT_TYPE, cns: 
     if res_off:
         lines.append(f"⏳ Оффлайн, применю позже: {len(res_off)}")
     await fw_menu(update, context, "\n".join(lines) or "Нечего применять — всё в порядке.")
+
+
+async def fw_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str, what: str):
+    """Ask before a list goes on/off or changes scope: one tap pushes to every router."""
+    d = fw_load()
+    v = d["lists"].get(key)
+    if not v:
+        await fw_menu(update, context); return
+    name = f"{v.get('icon', '')} {escape(v['name'])}"
+    n_all = len([1 for cn, r in load_routers().items() if not r.get("razr")])
+    exc = len(v.get("except") or [])
+    who = (f"на <b>всех {n_all - exc}</b> роутерах" if v.get("scope") == "all"
+           else f"на тест-роутере <b>{escape(d.get('test_router') or '—')}</b>")
+    blk = v.get("kind") == "block"
+    if what == "t":
+        if v.get("on"):
+            msg = (f"❌ Выключить «{name}» {who}?\n" +
+                   ("Блок снимется — сайты из списка откроются." if blk else "Обход VPN выключится."))
+        else:
+            msg = (f"✅ Включить «{name}» {who}?\n" +
+                   ("Сайты из списка будут заблокированы." if blk else "Сайты из списка пойдут мимо VPN."))
+        yes = f"fw_t:{key}"
+    else:
+        if v.get("scope") == "all":
+            msg = (f"🧪 Оставить «{name}» только на тест-роутере "
+                   f"<b>{escape(d.get('test_router') or '—')}</b>?\nНа остальных {n_all - 1} роутерах он снимется.")
+        else:
+            msg = (f"🌍 Включить «{name}» на <b>всех {n_all - exc}</b> роутерах?"
+                   + (f"\n(кроме исключений: {exc})" if exc else ""))
+        yes = f"fw_s:{key}"
+    if exc and what == "t":
+        msg += f"\n🙈 Исключения ({exc}) не меняются."
+    await safe_edit_text(update.callback_query, context, msg, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да", callback_data=yes),
+                                            InlineKeyboardButton("◀️ Нет", callback_data="fw_menu")]]))
 
 
 async def fw_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str):
